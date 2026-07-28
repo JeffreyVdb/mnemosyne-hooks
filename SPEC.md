@@ -1,0 +1,296 @@
+# mnemosyne-hooks — Specification
+
+Automatic memory for Claude Code and Codex, backed by [mnemosyne](https://github.com/mnemosyne-oss/mnemosyne).
+This repo contains exactly three things: an install script (with uninstall mode), hook scripts, and skills.
+
+Vocabulary: see [CONTEXT.md](./CONTEXT.md). Terms below (Fact, Extraction, Turn Gate, Checkpoint, …) are used per that glossary.
+
+## Goals
+
+1. **Global memory** — user preferences follow the user into every session of every agent.
+2. **History facts** — what happened in past sessions is recallable, per project.
+3. **Automatic saving** — Facts are captured by hooks without the user (or agent) having to remember to save them.
+4. **Trivial install/uninstall** — one script, both agents, fully reversible, never touches memory data or unrelated config.
+5. **Simple on-demand access** — three Skills (remember / recall / forget) instead of mnemosyne's 37-tool MCP server.
+
+## Non-goals
+
+- Running any daemon or server. Everything is CLI calls to `mnemosyne`.
+- Installing or managing mnemosyne itself.
+- Verbatim conversation capture (that noise anti-pattern can make most stored
+  memories raw `[USER]`/`[ASSISTANT]` dumps).
+- Multi-bank management. One default bank; litestream backs up one file.
+
+## Architecture
+
+```
+~/.mnemosyne-hooks/
+├── scripts/
+│   ├── session_start.py     # Session Injection + Sweep
+│   ├── prompt_recall.py     # gated Prompt Injection
+│   ├── stop_extract.py      # Turn Gate + Extraction (async)
+│   ├── session_end.py       # Flush
+│   └── lib/
+│       ├── common.py        # config load, hook stdin parse, logging, exit-0 guard
+│       ├── mnemo.py         # subprocess wrapper around `mnemosyne store/recall/delete`
+│       ├── transcript.py    # JSONL parsing, Transcript Delta, injected-block stripping
+│       ├── state.py         # Checkpoints, turn counters (atomic writes + flock)
+│       ├── extract.py       # OpenRouter call, fact schema validation, dedup
+│       └── project.py       # Project detection (git root name, cwd fallback)
+├── config.json              # user-editable settings
+└── state/
+    ├── <session_id>.json    # session/transcript metadata, Checkpoint, turn counter, injected ids
+    └── hooks.log            # rotating debug log (only when debug=true)
+```
+
+Hook Registrations point into `scripts/` by absolute path. Skills are copied into
+`~/.claude/skills/<name>/` and `~/.codex/skills/<name>/` (both agents scan only those fixed paths).
+
+All hook scripts are Python 3, stdlib only (`json`, `urllib.request`, `fcntl`, `subprocess`).
+If a future need justifies a dependency, PEP 723 inline metadata + `uv run` shebang is the sanctioned
+escape hatch — but the default is dep-free.
+
+### Invariants (apply to every hook)
+
+- **Exit 0 always.** A memory failure must never break an agent session. Errors go to the debug log.
+- **Anti-feedback loop.** Any `<mnemosyne-memories>` block is stripped from transcript content before
+  Extraction, and recalled content is never re-stored.
+- **Idempotent state.** State writes are atomic (`tmp` + `os.replace`) under `flock`.
+- **Marker discipline.** Every Hook Registration command contains the Marker `mnemosyne-hooks` (the
+  install dir name in the path already satisfies this). Install/uninstall only ever add/remove
+  Marker-matched entries.
+
+## Read path
+
+### Session Injection (`session_start.py`, event `SessionStart`, timeout 15s)
+
+1. Sweep: for each `state/*.json` older than the current session with an unflushed Checkpoint and
+   no activity for at least one hour, atomically claim it, run Extraction on its remaining Transcript
+   Delta (best effort, time-boxed), then delete the state file. The one-hour inactivity gate is a
+   deliberate safety deviation from sweeping every older state: it avoids racing normal parallel
+   sessions, delays crash recovery until a later SessionStart after that hour, and means a live but
+   idle session older than one hour can be swept and lose its Checkpoint and injected-id tracking.
+2. Recall #1 — Preferences: `mnemosyne recall "user preferences workflow rules" 5 --json`.
+3. Recall #2 — Project Facts: `mnemosyne recall "[project: <name>] <name>" 5 --json`.
+4. Filter both by Score Floor, drop raw-transcript-looking noise (`[USER]`/`[ASSISTANT]` prefixes),
+   dedupe, render one block, hard cap 1500 chars:
+
+```
+<mnemosyne-memories>
+User preferences:
+- <content>            (only if any cleared the floor)
+Project '<name>':
+- <content>
+Use /recall for deeper memory search.
+</mnemosyne-memories>
+```
+
+5. Emit as `additionalContext` (JSON hookSpecificOutput on Claude Code; plain stdout also accepted at
+   SessionStart). Nothing clears the floor → emit nothing.
+
+### Prompt Injection (`prompt_recall.py`, event `UserPromptSubmit`, timeout 10s)
+
+Gates, in order — any failure means inject nothing:
+
+1. Prompt ≥ 20 chars and not command-like (`/`-prefixed, shell paste heuristic).
+2. `mnemosyne recall "<prompt truncated to 400 chars>" 5 --json`.
+3. Score Floor 0.50 (config `prompt_score_floor`), keep top 3, drop anything already injected this
+   session (tracked in session state), drop transcript-noise entries.
+4. Cap 800 chars.
+
+Survivors are wrapped via `additionalContext` using the prompt-specific heading:
+
+```
+<mnemosyne-memories>
+Relevant memories:
+- <content>
+Use /recall for deeper memory search.
+</mnemosyne-memories>
+```
+
+Expected common case: silence.
+
+## Write path
+
+### Turn-gated Extraction (`stop_extract.py`, event `Stop`, async on Claude Code, timeout 60s)
+
+1. Bump the session turn counter. If `turns_since_extract < extract_every_n_turns` (default 10) → exit.
+2. Compute Transcript Delta from the Checkpoint (message index into the JSONL transcript).
+   Compaction detection: transcript shorter than Checkpoint → treat as fresh from index 0 (hindsight's trick).
+3. Serialize the Delta compactly (role + text, tool results truncated, injected blocks stripped).
+4. One OpenRouter chat call (default model `google/gemini-3.5-flash-lite`, config `llm_model`;
+   key from `OPENROUTER_API_KEY` env or config `openrouter_api_key`). Prompt asks for **0–5 Facts**
+   as strict JSON, with `max_tokens: 2048`:
+
+```json
+{"facts": [{"content": "...", "kind": "preference|decision|fact|lesson",
+            "scope": "global|project", "importance": 0.0}]}
+```
+
+   Instructions to the extractor: durable only — preferences, decisions with reasons, discovered
+   constraints, outcomes. No task narration, no code, no restating the prompt. Empty list is a good
+   answer. `strict: true` is requested from the route but is not trusted: the hook validates the
+   document shape and every Fact locally before any recall or store. Local validation enforces
+   structure and safety, not semantic keyword guesses: schema-valid Facts are never discarded merely
+   because they mention tests, refactors, renames, files, or call sites. Durable-vs-narration
+   selection belongs to the extraction prompt.
+5. For each Fact: dedup check — `mnemosyne recall "<content>" 1 --json`; skip if top score ≥ 0.50.
+   This threshold is calibrated to the real CLI's score scale: exact just-stored content was measured
+   at 0.5871, tagged/untagged variants at 0.6196/0.6258, and a unique tagged/untagged live-test
+   variant at 0.51856 (the previous 0.95 was unreachable).
+   Store: `mnemosyne store "<[project: name] >content" <kind> <importance>` (Project Tag only when
+   scope=project; global Facts stored with scope global via `MNEMOSYNE_DEFAULT_SCOPE=global` env for
+   that call, since the store CLI takes source+importance positionally).
+6. Commit the Checkpoint **only after** all stores succeed. A transient failure re-extracts the same
+   Delta after another complete Turn Gate interval (at-least-once; dedup makes that safe). Resetting
+   the failed-attempt counter provides billing backoff instead of calling the LLM on every Stop.
+
+Model bake-off (two prompts × eight transcripts, two independent runs):
+`google/gemini-3.5-flash-lite` scored 8/8 on both prompts with zero malformed
+responses in 32 calls, 0.7s median latency, and approximately $0.176 per 1,000
+extractions. `@preset/gpt-oss-20b-cheap` was rejected for runaway generation:
+four calls reached its 65,536-token cap, took 383–402 seconds, and returned
+unparseable JSON; it scored 5/8 with three errors and cost approximately $3.23
+per 1,000 extractions. `xiaomi/mimo-v2.5` is the cheap alternative (8/8 with
+the revised prompt, approximately $0.059 per 1,000 extractions).
+
+### Flush (`session_end.py`, event `SessionEnd`, timeout 30s)
+
+Runs the same Extraction ignoring the Turn Gate, then deletes the session state file.
+Codex nuance: Codex's SessionEnd budget is too small for an LLM call, so on Codex the Flush is not
+registered; leftovers are picked up by the next Sweep. (Claude Code gets the real Flush.)
+
+## Skills
+
+One source in `skills/`, copied to both agents. Frontmatter format is identical (verified on both).
+Each is a thin wrapper around one CLI call — the SKILL.md tells the agent exactly the command to run
+and how to present results. No MCP server involved.
+
+| Skill | Invocation | Behavior |
+|---|---|---|
+| `remember` | `/remember <fact>` or agent-initiated | Normalize to a Fact (add Project Tag unless clearly global), pick kind + importance, `mnemosyne store`. Confirm with the stored id. |
+| `recall` | `/recall <query>` | `mnemosyne recall "<query>" 8 --json`, present as a ranked list with ids and dates, note when nothing relevant found. |
+| `forget` | `/forget <description>` | `mnemosyne recall` to locate candidates, show them, `mnemosyne delete <id>` on the confirmed one. Destructive → always confirm before deleting. |
+
+## Installer (`install.sh`)
+
+Bash. Modes: `./install.sh [--uninstall] [--claude-only|--codex-only] [--dry-run]`.
+JSON/TOML surgery is done by embedded `python3 -` heredocs (no jq dependency).
+
+Install steps:
+
+1. Preflight: `mnemosyne` on PATH (else print install instructions, exit 1); `python3` present;
+   warn (not fail) if no `OPENROUTER_API_KEY` and no key in config — write path will be disabled until set.
+2. Copy `hooks/` → `~/.mnemosyne-hooks/scripts/`; create `config.json` from defaults if absent
+   (never overwrite an existing config).
+3. Claude Code (if `~/.claude/` exists / not excluded):
+   - Strip-then-add into `~/.claude/settings.json` `hooks`: remove Marker-matched entries, append fresh
+     Registrations for SessionStart / UserPromptSubmit / Stop (`async: true`) / SessionEnd.
+     Untouched: every non-Marker entry. Atomic write, `.bak.<timestamp>` backup once per run.
+   - Copy skills → `~/.claude/skills/{remember,recall,forget}/`.
+4. Codex (if `~/.codex/` exists / not excluded):
+   - Merge into `~/.codex/hooks.json` (create if missing): same strip-then-add, events
+     SessionStart / UserPromptSubmit / Stop. No SessionEnd (see Flush note).
+     **Append-only ordering is mandatory** — see the trust gate below.
+   - Ensure `hooks = true` under `[features]` in `~/.codex/config.toml` (append-only edit).
+   - **Register the Codex hook trust gate.** Codex refuses to execute a hook whose hash is not
+     registered under `[hooks.state]` in `~/.codex/config.toml`, and an unregistered hook fails
+     *silently* — it simply never fires. Entries look like:
+
+     ```toml
+     [hooks.state."<hooks.json path>:<snake_case_event>:<matcher_index>:<hook_index>"]
+     trusted_hash = "sha256:<hex>"
+     ```
+
+     Two consequences:
+
+     - The key is **position-dependent**. Reordering or reindexing `hooks.json` invalidates the trust
+       of *foreign* hooks, silently disabling other tools' Codex hooks. The installer must therefore
+       append our Registrations after all existing ones and never renumber a surviving foreign entry;
+       uninstall must likewise not shift the indices of entries it leaves behind.
+     - The installer must compute and write `trusted_hash` for its own Registrations. If the hash
+       cannot be produced, the installer must **detect the untrusted state and fail loudly** with an
+       actionable message. Silently leaving hooks unregistered is forbidden: the failure mode is a
+       write path that appears installed and never runs.
+   - Copy skills → `~/.codex/skills/`.
+5. Print a summary of every file touched.
+
+Uninstall (`--uninstall`) reverses exactly that: remove Marker-matched Registrations from both agent
+configs, remove the three skills from both skills dirs, delete `~/.mnemosyne-hooks/`.
+Leaves alone: mnemosyne binary, memory data, `[features] hooks` flag (other tools may use it), backups.
+Idempotent in both directions; running install twice upgrades in place.
+
+## config.json (defaults)
+
+```json
+{
+  "llm_model": "google/gemini-3.5-flash-lite",
+  "openrouter_api_key": "",
+  "extract_every_n_turns": 10,
+  "prompt_score_floor": 0.50,
+  "session_score_floor": 0.35,
+  "session_inject_max_chars": 1500,
+  "prompt_inject_max_chars": 800,
+  "prompt_min_chars": 20,
+  "recall_top_k": 5,
+  "dedup_score": 0.50,
+  "mnemosyne_timeout_seconds": 8.0,
+  "debug": false
+}
+```
+
+`config.defaults.json` in the repo is the installer's template for a fresh `config.json`. It must stay
+byte-equivalent in content to `hooks/lib/common.py`'s `DEFAULT_CONFIG`, which remains the runtime
+source of truth; a test pins the two together so they cannot drift.
+
+Env overrides: `MNEMOSYNE_HOOKS_<UPPER_SNAKE_KEY>`; `OPENROUTER_API_KEY` beats the config key.
+Mnemosyne wrappers also accept the caller's remaining hook budget and reserve one second of headroom;
+the configured timeout is always clamped below that budget.
+
+## Repo layout
+
+```
+mnemosyne-hooks/
+├── install.sh
+├── hooks/                  # sources copied to ~/.mnemosyne-hooks/scripts/
+│   ├── session_start.py
+│   ├── prompt_recall.py
+│   ├── stop_extract.py
+│   ├── session_end.py
+│   └── lib/...
+├── skills/
+│   ├── remember/SKILL.md
+│   ├── recall/SKILL.md
+│   └── forget/SKILL.md
+├── config.defaults.json
+├── SPEC.md  CONTEXT.md  README.md
+├── docs/adr/
+└── tickets/                # filesystem ticket tracking, see tickets/README.md
+```
+
+## Risks / open items
+
+- **mnemosyne CLI latency** (~1.3–1.8s/call, embedding model load): acceptable at SessionStart,
+  noticeable on UserPromptSubmit. Mitigation: strict gates mean most prompts skip recall entirely… but
+  the recall itself still runs before gating on score. If real-world latency annoys: pre-warm at
+  SessionStart, or read path via `mnemosyne-browser`'s read-only HTTP `GET /api/search` as opt-in.
+- **`mnemosyne store` scope control (verified in ticket 0001)**: CLI takes
+  `content source importance` positionally. The local CLI honors
+  `MNEMOSYNE_DEFAULT_SCOPE=global` per invocation, confirmed by querying the stored row's `scope`
+  in SQLite. Global Facts therefore use the native scope field; no content-tag fallback is needed.
+- **Codex hook payload shape** is less documented than Claude Code's; `transcript_path`/`prompt` field
+  names must be verified against the local Codex version during ticket 0004.
+- **Existing DB noise**: injection filters drop `[USER]/[ASSISTANT]`-prefixed hits, but a one-time
+  `mnemosyne hygiene clean` is recommended in the README.
+
+## Decision log
+
+| # | Decision | Why |
+|---|---|---|
+| 1 | CLI transport, no daemon/MCP/HTTP | mnemosyne has no HTTP write API; CLI is its own blessed integration pattern (`integrations/zero/`); zero moving parts. See ADR-0001. |
+| 2 | SessionStart + gated per-prompt injection | Stable prefs at start; relevance without context pollution per prompt. |
+| 3 | LLM Extraction over verbatim capture | Verbatim is the proven noise source (hermes provider). Sub-cent OpenRouter calls, turn-gated. See ADR-0002. |
+| 4 | One bank + Project Tags | One SQLite file = litestream-friendly; cross-project recall preserved. |
+| 5 | remember/recall/forget skills, no MCP | 37 MCP tools → 3 commands covering 99% of use. |
+| 6 | Python3 stdlib hooks, bash installer | Same conclusion hindsight and pmb reached independently. |
+| 7 | Marker strip-then-add config merge | pmb's approach: idempotent, upgrade-in-place, never clobbers foreign hooks (hindsight's shallow merge would). |

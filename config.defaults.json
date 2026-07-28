@@ -1,0 +1,14 @@
+{
+  "llm_model": "google/gemini-3.5-flash-lite",
+  "openrouter_api_key": "",
+  "extract_every_n_turns": 10,
+  "prompt_score_floor": 0.5,
+  "session_score_floor": 0.35,
+  "session_inject_max_chars": 1500,
+  "prompt_inject_max_chars": 800,
+  "prompt_min_chars": 20,
+  "recall_top_k": 5,
+  "dedup_score": 0.5,
+  "mnemosyne_timeout_seconds": 8.0,
+  "debug": false
+}
