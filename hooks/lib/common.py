@@ -15,6 +15,10 @@ import fcntl
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "llm_model": "google/gemini-3.5-flash-lite",
+    "llm_base_url": "https://openrouter.ai/api/v1",
+    "llm_api_key": "",
+    "llm_env_file": "",
+    "llm_max_tokens": 512,
     "openrouter_api_key": "",
     "extract_every_n_turns": 10,
     "prompt_score_floor": 0.50,
@@ -22,7 +26,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "session_inject_max_chars": 1500,
     "prompt_inject_max_chars": 800,
     "prompt_min_chars": 20,
-    "recall_top_k": 5,
+    "recall_top_k": 10,
+    "rerank_url": "",
+    "rerank_score_floor": 0.20,
+    "rerank_timeout_seconds": 1.0,
     "dedup_score": 0.50,
     "mnemosyne_timeout_seconds": 8.0,
     "debug": False,
@@ -34,6 +41,12 @@ STATE_DIR = INSTALL_ROOT / "state"
 LOG_PATH = STATE_DIR / "hooks.log"
 _LOG_MAX_BYTES = 1_000_000
 _F = TypeVar("_F", bound=Callable[..., Any])
+_LLM_ENV_KEYS = {
+    "MNEMOSYNE_LLM_MODEL": "llm_model",
+    "MNEMOSYNE_LLM_BASE_URL": "llm_base_url",
+    "MNEMOSYNE_LLM_API_KEY": "llm_api_key",
+    "MNEMOSYNE_LLM_MAX_TOKENS": "llm_max_tokens",
+}
 
 
 def _coerce_env(value: str, default: Any) -> Any:
@@ -72,11 +85,41 @@ def _validated_config_value(value: Any, default: Any) -> Any:
     return value if isinstance(value, type(default)) else default
 
 
-def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
-    """Load config.json, then apply typed environment overrides.
+def _load_llm_env_file(path: str) -> dict[str, Any]:
+    """Read only Mnemosyne's OpenAI-compatible LLM settings."""
+    values: dict[str, Any] = {}
+    if not path.strip():
+        return values
+    try:
+        for raw_line in Path(path).expanduser().read_text(
+            encoding="utf-8"
+        ).splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            name, value = line.split("=", 1)
+            name = name.strip()
+            if name not in _LLM_ENV_KEYS:
+                continue
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            config_key = _LLM_ENV_KEYS[name]
+            values[config_key] = _coerce_env(
+                value,
+                DEFAULT_CONFIG[config_key],
+            )
+    except OSError:
+        return {}
+    return values
 
-    Invalid files and values retain defaults. OPENROUTER_API_KEY has the
-    documented precedence over both config and MNEMOSYNE_HOOKS_*.
+
+def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    """Load config.json, an optional LLM env file, then environment overrides.
+
+    Invalid files and values retain defaults. An env file containing generic
+    MNEMOSYNE_LLM_* values can be shared with the standalone sleep service.
+    OPENROUTER_API_KEY remains a legacy override for openrouter_api_key only.
     """
     config = dict(DEFAULT_CONFIG)
     try:
@@ -87,6 +130,11 @@ def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
                 for key, default in DEFAULT_CONFIG.items():
                     if key in loaded:
                         config[key] = _validated_config_value(loaded[key], default)
+
+        env_file_override = os.environ.get("MNEMOSYNE_HOOKS_LLM_ENV_FILE")
+        if env_file_override is not None:
+            config["llm_env_file"] = env_file_override
+        config.update(_load_llm_env_file(str(config["llm_env_file"])))
 
         for key, default in DEFAULT_CONFIG.items():
             env_value = os.environ.get(f"MNEMOSYNE_HOOKS_{key.upper()}")

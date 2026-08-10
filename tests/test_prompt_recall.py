@@ -56,6 +56,11 @@ class PromptRecallTests(unittest.TestCase):
                 return_value=_config(),
             ),
             mock.patch.object(
+                prompt_recall,
+                "project_name",
+                return_value="portable-project",
+            ),
+            mock.patch.object(
                 prompt_recall.mnemo.subprocess,
                 "run",
                 return_value=completed,
@@ -108,7 +113,7 @@ class PromptRecallTests(unittest.TestCase):
         run.assert_called_once()
         self.assertEqual(
             run.call_args.args[0],
-            ["mnemosyne", "recall", prompt, "5", "--json"],
+            ["mnemosyne", "recall", prompt, "10", "--json"],
         )
 
     def test_missing_session_id_never_spawns_recall(self) -> None:
@@ -177,11 +182,86 @@ class PromptRecallTests(unittest.TestCase):
         self.assertEqual(second_output.getvalue(), "")
         self.assertEqual(saved["injected_ids"], ["decision-1"])
         self.assertEqual(recall.call_count, 2)
-        self.assertEqual(recall.call_args_list[0].args, (prompt[:400], 5))
+        self.assertEqual(recall.call_args_list[0].args, (prompt[:400], 10))
         self.assertLess(
             recall.call_args_list[0].kwargs["caller_budget_seconds"],
             10.0,
         )
+
+    def test_project_fact_from_another_project_is_not_injected(self) -> None:
+        memory = {
+            "id": "cloud-infrastructure-policy",
+            "content": (
+                "[project: cloud-infrastructure] [project: cloud-infrastructure] "
+                "Push to main is not allowed; all changes must follow the PR flow."
+            ),
+            "score": 0.99,
+        }
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(
+                prompt_recall,
+                "load_config",
+                return_value=_config(),
+            ),
+            mock.patch.object(
+                prompt_recall.mnemo,
+                "recall",
+                return_value=[memory],
+            ),
+        ):
+            output = io.StringIO()
+            result = prompt_recall.main(
+                io.StringIO(
+                    json.dumps(
+                        _payload(
+                            "Commit these mnemosyne-hooks changes straight to main."
+                        )
+                    )
+                ),
+                output,
+                state_dir=directory,
+            )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(output.getvalue(), "")
+
+    def test_project_fact_from_the_current_project_is_injected(self) -> None:
+        memory = {
+            "id": "portable-project-policy",
+            "content": (
+                "[project: portable-project] "
+                "This repository permits its own documented workflow."
+            ),
+            "score": 0.99,
+        }
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(
+                prompt_recall,
+                "load_config",
+                return_value=_config(),
+            ),
+            mock.patch.object(
+                prompt_recall.mnemo,
+                "recall",
+                return_value=[memory],
+            ),
+        ):
+            output = io.StringIO()
+            result = prompt_recall.main(
+                io.StringIO(
+                    json.dumps(_payload("Explain this project's workflow policy."))
+                ),
+                output,
+                state_dir=directory,
+            )
+
+        block = json.loads(output.getvalue())["hookSpecificOutput"][
+            "additionalContext"
+        ]
+        self.assertEqual(result, 0)
+        self.assertIn("This repository permits", block)
 
     def test_failed_stdout_write_rolls_back_id_for_the_next_hook(self) -> None:
         class BrokenOutput(io.StringIO):
@@ -386,6 +466,148 @@ class PromptRecallTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertIn("Exactly relevant enough.", block)
 
+    def test_weak_secondary_hit_is_dropped_relative_to_the_best_match(self) -> None:
+        memories = [
+            {
+                "id": "best",
+                "content": "Best lexical match.",
+                "score": 0.20,
+                "keyword_score": 0.90,
+            },
+            {
+                "id": "close",
+                "content": "Close lexical match.",
+                "score": 0.90,
+                "keyword_score": 0.75,
+            },
+            {
+                "id": "weak",
+                "content": "Weak secondary match.",
+                "score": 0.99,
+                "keyword_score": 0.70,
+            },
+        ]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(
+                prompt_recall,
+                "load_config",
+                return_value=_config(),
+            ),
+            mock.patch.object(
+                prompt_recall.mnemo,
+                "recall",
+                return_value=memories,
+            ),
+        ):
+            output = io.StringIO()
+            prompt_recall.main(
+                io.StringIO(
+                    json.dumps(_payload("Find the strongest matching memory."))
+                ),
+                output,
+                state_dir=directory,
+            )
+
+        block = json.loads(output.getvalue())["hookSpecificOutput"][
+            "additionalContext"
+        ]
+        self.assertIn("Best lexical match.", block)
+        self.assertIn("Close lexical match.", block)
+        self.assertNotIn("Weak secondary match.", block)
+
+    def test_tei_reranker_overrides_lexical_order_and_uses_its_floor(self) -> None:
+        memories = [
+            {
+                "id": "lexical",
+                "content": "Lexically strong but irrelevant.",
+                "score": 0.9,
+                "keyword_score": 0.9,
+            },
+            {
+                "id": "semantic",
+                "content": "Semantically relevant despite a weak base score.",
+                "score": 0.1,
+                "keyword_score": 0.1,
+            },
+        ]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(
+                prompt_recall,
+                "load_config",
+                return_value=_config(
+                    rerank_url="http://127.0.0.1:8082/rerank",
+                ),
+            ),
+            mock.patch.object(
+                prompt_recall.mnemo,
+                "recall",
+                return_value=memories,
+            ),
+            mock.patch.object(
+                prompt_recall.rerank,
+                "rank",
+                return_value=[
+                    {**memories[1], "rerank_score": 0.8},
+                    {**memories[0], "rerank_score": 0.01},
+                ],
+            ) as rank,
+        ):
+            output = io.StringIO()
+            prompt_recall.main(
+                io.StringIO(
+                    json.dumps(_payload("Find the semantically relevant fact."))
+                ),
+                output,
+                state_dir=directory,
+            )
+
+        block = json.loads(output.getvalue())["hookSpecificOutput"][
+            "additionalContext"
+        ]
+        self.assertIn("Semantically relevant", block)
+        self.assertNotIn("Lexically strong", block)
+        self.assertEqual(rank.call_args.args[1][1]["id"], "semantic")
+
+    def test_tei_failure_falls_back_to_local_lexical_ranking(self) -> None:
+        memory = {
+            "id": "fallback",
+            "content": "Local fallback survives.",
+            "score": 0.9,
+        }
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(
+                prompt_recall,
+                "load_config",
+                return_value=_config(
+                    rerank_url="http://127.0.0.1:8082/rerank",
+                ),
+            ),
+            mock.patch.object(
+                prompt_recall.mnemo,
+                "recall",
+                return_value=[memory],
+            ),
+            mock.patch.object(
+                prompt_recall.rerank,
+                "rank",
+                return_value=None,
+            ),
+        ):
+            output = io.StringIO()
+            prompt_recall.main(
+                io.StringIO(json.dumps(_payload("Find the fallback memory."))),
+                output,
+                state_dir=directory,
+            )
+
+        block = json.loads(output.getvalue())["hookSpecificOutput"][
+            "additionalContext"
+        ]
+        self.assertIn("Local fallback survives.", block)
+
     def test_noise_is_filtered_before_only_top_three_survivors_are_injected(
         self,
     ) -> None:
@@ -397,7 +619,7 @@ class PromptRecallTests(unittest.TestCase):
             },
             {"id": "one", "content": "First relevant fact.", "score": 0.90},
             {"id": "two", "content": "Second relevant fact.", "score": 0.80},
-            {"id": "three", "content": "Third relevant fact.", "score": 0.70},
+            {"id": "three", "content": "Third relevant fact.", "score": 0.73},
             {"id": "four", "content": "Fourth relevant fact.", "score": 0.60},
             {
                 "id": "weak",

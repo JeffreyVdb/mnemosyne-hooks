@@ -22,11 +22,11 @@ from .project import project_name
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_MAX_TIMEOUT_SECONDS = 45.0
-OPENROUTER_MAX_TOKENS = 2048
+LLM_MAX_TOKENS_HARD_CAP = 2048
 _CALL_HEADROOM_SECONDS = 2.0
 _MIN_CALL_BUDGET_SECONDS = 1.1
 _MAX_RESPONSE_BYTES = 32 * 1024
-_MISSING_KEY_MARKER = ".openrouter-key-missing.logged"
+_MISSING_KEY_MARKER = ".llm-key-missing.logged"
 _MEMORY_TAG = re.compile(r"</?mnemosyne-memories\b", re.IGNORECASE)
 _SECRET_ASSIGNMENT = re.compile(
     r"(?i)\b(?:api[_ -]?key|access[_ -]?token|auth[_ -]?token|password|secret)"
@@ -36,7 +36,7 @@ _SECRET_TOKEN = re.compile(
     r"(?i)\b(?:sk-(?:or-v1-)?[a-z0-9_-]{12,}|github_pat_[a-z0-9_]{12,}|"
     r"gh[opusr]_[a-z0-9_]{12,}|AKIA[A-Z0-9]{16})\b"
 )
-class _OpenRouterWallTimeout(TimeoutError):
+class _LLMWallTimeout(TimeoutError):
     pass
 
 FACT_SCHEMA: dict[str, Any] = {
@@ -125,11 +125,15 @@ def _redact_secrets(value: str, api_key: str) -> str:
         return ""
 
 
-def _request_body(model: str, serialized_delta: str) -> bytes:
+def _request_body(
+    model: str,
+    serialized_delta: str,
+    max_tokens: int = 512,
+) -> bytes:
     document = {
         "model": model,
         "temperature": 0,
-        "max_tokens": OPENROUTER_MAX_TOKENS,
+        "max_tokens": max(1, min(int(max_tokens), LLM_MAX_TOKENS_HARD_CAP)),
         "messages": [
             {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
             {
@@ -161,6 +165,7 @@ def _perform_openrouter_request(
     body: bytes,
     api_key: str,
     timeout_seconds: float,
+    url: str | None = None,
 ) -> str | None:
     """Execute the HTTP boundary with an explicit per-call timeout."""
     timeout = max(0.1, float(timeout_seconds))
@@ -169,6 +174,7 @@ def _perform_openrouter_request(
             body,
             api_key,
             timeout,
+            url,
         )
 
     armed_alarm = False
@@ -177,7 +183,7 @@ def _perform_openrouter_request(
         previous_handler = signal.getsignal(signal.SIGALRM)
 
         def expire(_signum: int, _frame: Any) -> None:
-            raise _OpenRouterWallTimeout("OpenRouter wall timeout expired")
+            raise _LLMWallTimeout("LLM wall timeout expired")
 
         signal.signal(signal.SIGALRM, expire)
         signal.setitimer(signal.ITIMER_REAL, timeout)
@@ -186,10 +192,10 @@ def _perform_openrouter_request(
             body,
             api_key,
             timeout,
-            OPENROUTER_URL,
+            url or OPENROUTER_URL,
         )
     except Exception as exc:
-        debug_log("OpenRouter extraction request failed", error=exc)
+        debug_log("LLM extraction request failed", error=exc)
         return None
     finally:
         if armed_alarm:
@@ -203,16 +209,22 @@ def _read_openrouter_response(
     timeout: float,
     url: str,
 ) -> str | None:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if "openrouter.ai" in url:
+        headers.update(
+            {
+                "HTTP-Referer": "https://github.com/JeffreyVdb/mnemosyne-hooks",
+                "X-Title": "mnemosyne-hooks",
+            }
+        )
     request = urllib.request.Request(
         url,
         data=body,
         method="POST",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://github.com/JeffreyVdb/mnemosyne-hooks",
-            "X-Title": "mnemosyne-hooks",
-        },
+        headers=headers,
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         raw = response.read(_MAX_RESPONSE_BYTES + 1)
@@ -245,6 +257,7 @@ def _perform_openrouter_request_in_process(
     body: bytes,
     api_key: str,
     timeout: float,
+    url: str | None = None,
 ) -> str | None:
     """Give worker-thread callers a killable wall-clock boundary."""
     process: multiprocessing.Process | None = None
@@ -257,7 +270,7 @@ def _perform_openrouter_request_in_process(
         receiver, sender = context.Pipe(duplex=False)
         process = context.Process(
             target=_openrouter_process_worker,
-            args=(sender, body, api_key, timeout, OPENROUTER_URL),
+            args=(sender, body, api_key, timeout, url or OPENROUTER_URL),
             daemon=True,
         )
         process.start()
@@ -267,10 +280,10 @@ def _perform_openrouter_request_in_process(
         remaining = max(0.0, timeout - (time.monotonic() - started))
         if receiver.poll(remaining):
             return receiver.recv()
-        debug_log("OpenRouter extraction request hit its wall timeout")
+        debug_log("LLM extraction request hit its wall timeout")
         return None
     except Exception as exc:
-        debug_log("OpenRouter extraction request failed", error=exc)
+        debug_log("LLM extraction request failed", error=exc)
         return None
     finally:
         if receiver is not None:
@@ -339,8 +352,23 @@ def _parse_fact_document(content: Any, api_key: str) -> list[dict[str, Any]] | N
             return None
         return facts
     except Exception as exc:
-        debug_log("OpenRouter returned malformed Fact JSON", error=exc)
+        debug_log("LLM returned malformed Fact JSON", error=exc)
         return None
+
+
+def _api_key(config: dict[str, Any]) -> str:
+    return str(
+        config.get("llm_api_key") or config.get("openrouter_api_key") or ""
+    ).strip()
+
+
+def _chat_completions_url(config: dict[str, Any]) -> str:
+    base_url = str(
+        config.get("llm_base_url") or "https://openrouter.ai/api/v1"
+    ).strip().rstrip("/")
+    if base_url.endswith("/chat/completions"):
+        return base_url
+    return f"{base_url}/chat/completions"
 
 
 def _call_openrouter(
@@ -353,12 +381,18 @@ def _call_openrouter(
         if not math.isfinite(available) or available < 0.1:
             return None
         timeout = min(OPENROUTER_MAX_TIMEOUT_SECONDS, available)
-        api_key = str(config.get("openrouter_api_key", ""))
+        api_key = _api_key(config)
         body = _request_body(
             str(config.get("llm_model", "google/gemini-3.5-flash-lite")),
             _redact_secrets(serialized_delta, api_key),
+            int(config.get("llm_max_tokens", 512)),
         )
-        raw_response = _perform_openrouter_request(body, api_key, timeout)
+        raw_response = _perform_openrouter_request(
+            body,
+            api_key,
+            timeout,
+            _chat_completions_url(config),
+        )
         if raw_response is None:
             return None
         response = json.loads(raw_response)
@@ -370,7 +404,7 @@ def _call_openrouter(
         content = message.get("content") if isinstance(message, dict) else None
         return _parse_fact_document(content, api_key)
     except Exception as exc:
-        debug_log("OpenRouter response validation failed", error=exc)
+        debug_log("LLM response validation failed", error=exc)
         return None
 
 
@@ -396,7 +430,7 @@ def _log_missing_key_once(
         )
         os.write(descriptor, b"logged\n")
         debug_log(
-            "OpenRouter API key missing; extraction disabled",
+            "LLM API key missing; extraction disabled",
             config=config,
         )
     except FileExistsError:
@@ -488,7 +522,7 @@ def extract_session_state(
         ).replace("]", "&#93;")
 
         config = load_config()
-        api_key = str(config.get("openrouter_api_key", "")).strip()
+        api_key = _api_key(config)
         if not api_key:
             _log_missing_key_once(config, state_dir)
             return False

@@ -28,13 +28,17 @@ SESSION_HARD_MAX_CHARS = 1500
 STALE_STATE_AGE_SECONDS = 60.0 * 60.0
 _MIN_CALL_BUDGET_SECONDS = 1.1
 _NOISE_PREFIX = re.compile(
-    r"^\s*(?:\[project:[^\]]+\]\s*)?\[(?:user|assistant)\]",
+    r"^\s*(?:\[project:[^\]]+\]\s*)?"
+    r"(?:\[(?:user|assistant)\]|<(?:think|analysis|reflection)>|\[memoria\b)",
     re.IGNORECASE,
 )
 _MEMORY_TAG = re.compile(
     r"</?mnemosyne-memories\b",
     re.IGNORECASE,
 )
+_CONTENT_TOKEN = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+_NEAR_DUPLICATE_CONTAINMENT = 0.60
+_NEAR_DUPLICATE_MIN_TOKENS = 8
 Recall = Callable[..., list[dict[str, Any]]]
 SweepExtractor = Callable[[dict[str, Any], float], bool]
 
@@ -176,6 +180,47 @@ def _neutralize_memory_tags(value: str) -> str:
     )
 
 
+def _relevance_score(memory: dict[str, Any]) -> float:
+    """Prefer Mnemosyne's lexical relevance over its recency-decayed score."""
+    for key in ("keyword_score", "score"):
+        if key not in memory:
+            continue
+        try:
+            score = float(memory[key])
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if math.isfinite(score):
+            return score
+    return 0.0
+
+
+def _content_tokens(content: str) -> set[str]:
+    tokens: set[str] = set()
+    for raw_token in _CONTENT_TOKEN.findall(content):
+        token = raw_token.casefold()
+        if len(token) <= 2:
+            continue
+        if len(token) > 4 and token.endswith("s"):
+            token = token[:-1]
+        tokens.add(token)
+    return tokens
+
+
+def _is_near_duplicate(content: str, prior_contents: list[str]) -> bool:
+    tokens = _content_tokens(content)
+    if len(tokens) < _NEAR_DUPLICATE_MIN_TOKENS:
+        return False
+    for prior in prior_contents:
+        prior_tokens = _content_tokens(prior)
+        smaller = min(len(tokens), len(prior_tokens))
+        if smaller < _NEAR_DUPLICATE_MIN_TOKENS:
+            continue
+        containment = len(tokens & prior_tokens) / smaller
+        if containment >= _NEAR_DUPLICATE_CONTAINMENT:
+            return True
+    return False
+
+
 def filter_memories(
     groups: list[list[dict[str, Any]]],
     score_floor: float,
@@ -183,15 +228,13 @@ def filter_memories(
     """Apply the Score Floor, transcript-noise filter, and cross-group dedup."""
     seen_ids: set[str] = set()
     seen_content: set[str] = set()
+    accepted_contents: list[str] = []
     filtered: list[list[dict[str, Any]]] = []
 
     for group in groups:
         survivors: list[dict[str, Any]] = []
-        for memory in group:
-            try:
-                score = float(memory.get("score", 0.0))
-            except (AttributeError, TypeError, ValueError):
-                continue
+        for memory in sorted(group, key=_relevance_score, reverse=True):
+            score = _relevance_score(memory)
             content = _clean_content(memory.get("content"))
             memory_id = str(memory.get("id", ""))
             content_key = content.casefold()
@@ -202,14 +245,18 @@ def filter_memories(
                 or _NOISE_PREFIX.match(content)
                 or (memory_id and memory_id in seen_ids)
                 or content_key in seen_content
+                or _is_near_duplicate(content, accepted_contents)
             ):
                 continue
-            survivors.append(
+            survivor = dict(memory)
+            survivor.update(
                 {"id": memory_id, "content": content, "score": score}
             )
+            survivors.append(survivor)
             if memory_id:
                 seen_ids.add(memory_id)
             seen_content.add(content_key)
+            accepted_contents.append(content)
         filtered.append(survivors)
 
     return filtered
@@ -354,8 +401,26 @@ def run_session_start(
         except Exception as exc:
             debug_log("SessionStart recall failed", error=exc)
 
+    preference_candidates = [
+        memory
+        for memory in recalled[0]
+        if (
+            not memory.get("source")
+            or str(memory.get("source", "")).casefold() == "preference"
+        )
+        and (
+            not memory.get("scope")
+            or str(memory.get("scope", "")).casefold() == "global"
+        )
+    ]
+    project_tag = f"[project: {current_project}]".casefold()
+    project_candidates = [
+        memory
+        for memory in recalled[1]
+        if _clean_content(memory.get("content")).casefold().startswith(project_tag)
+    ]
     preferences, project_facts = filter_memories(
-        recalled,
+        [preference_candidates, project_candidates],
         float(config["session_score_floor"]),
     )
     block, rendered_ids = _render_memories_with_ids(

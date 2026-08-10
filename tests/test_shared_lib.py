@@ -67,6 +67,29 @@ class CommonTests(unittest.TestCase):
         self.assertEqual(config["prompt_min_chars"], 42)
         self.assertIs(config["debug"], True)
 
+    def test_shared_llm_env_file_loads_openai_compatible_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env_path = Path(directory) / "llm.env"
+            env_path.write_text(
+                "MNEMOSYNE_LLM_BASE_URL=https://litellm.example/v1\n"
+                "MNEMOSYNE_LLM_API_KEY=test-shared-key\n"
+                "MNEMOSYNE_LLM_MODEL=gemini/test-model\n"
+                "MNEMOSYNE_LLM_MAX_TOKENS=384\n"
+                "UNRELATED=ignored\n",
+                encoding="utf-8",
+            )
+            config_path = Path(directory) / "config.json"
+            config_path.write_text(
+                json.dumps({"llm_env_file": str(env_path)}),
+                encoding="utf-8",
+            )
+            config = common.load_config(config_path)
+
+        self.assertEqual(config["llm_base_url"], "https://litellm.example/v1")
+        self.assertEqual(config["llm_api_key"], "test-shared-key")
+        self.assertEqual(config["llm_model"], "gemini/test-model")
+        self.assertEqual(config["llm_max_tokens"], 384)
+
     def test_hook_input_and_exit_zero_are_failure_safe(self) -> None:
         self.assertEqual(
             common.parse_hook_input(io.StringIO('{"session_id":"s"}')),
@@ -403,9 +426,8 @@ class RealMnemosyneAcceptanceTests(unittest.TestCase):
                 result for result in results if result["id"] == memory_id
             ]
             self.assertEqual(len(matching), 1)
-            self.assertEqual(
-                set(matching[0]),
-                {"id", "content", "score"},
+            self.assertTrue(
+                {"id", "content", "score"}.issubset(matching[0])
             )
 
             stats = subprocess.run(

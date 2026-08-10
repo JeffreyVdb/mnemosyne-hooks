@@ -1,7 +1,8 @@
 # mnemosyne-hooks — Specification
 
 Automatic memory for Claude Code and Codex, backed by [mnemosyne](https://github.com/mnemosyne-oss/mnemosyne).
-This repo contains exactly three things: an install script (with uninstall mode), hook scripts, and skills.
+The core consists of an install script (with uninstall mode), hook scripts, and
+skills. An optional Podman Quadlet provides local cross-encoder reranking.
 
 Vocabulary: see [CONTEXT.md](./CONTEXT.md). Terms below (Fact, Extraction, Turn Gate, Checkpoint, …) are used per that glossary.
 
@@ -15,7 +16,8 @@ Vocabulary: see [CONTEXT.md](./CONTEXT.md). Terms below (Fact, Extraction, Turn 
 
 ## Non-goals
 
-- Running any daemon or server. Everything is CLI calls to `mnemosyne`.
+- Requiring a daemon or server. Mnemosyne access remains CLI-only; the optional
+  local TEI reranker is an optimization with a lexical fallback.
 - Installing or managing mnemosyne itself.
 - Verbatim conversation capture (that noise anti-pattern can make most stored
   memories raw `[USER]`/`[ASSISTANT]` dumps).
@@ -33,9 +35,10 @@ Vocabulary: see [CONTEXT.md](./CONTEXT.md). Terms below (Fact, Extraction, Turn 
 │   └── lib/
 │       ├── common.py        # config load, hook stdin parse, logging, exit-0 guard
 │       ├── mnemo.py         # subprocess wrapper around `mnemosyne store/recall/delete`
+│       ├── rerank.py        # optional local TEI /rerank client
 │       ├── transcript.py    # JSONL parsing, Transcript Delta, injected-block stripping
 │       ├── state.py         # Checkpoints, turn counters (atomic writes + flock)
-│       ├── extract.py       # OpenRouter call, fact schema validation, dedup
+│       ├── extract.py       # OpenAI-compatible LLM call, fact validation, dedup
 │       └── project.py       # Project detection (git root name, cwd fallback)
 ├── config.json              # user-editable settings
 └── state/
@@ -70,10 +73,14 @@ escape hatch — but the default is dep-free.
    deliberate safety deviation from sweeping every older state: it avoids racing normal parallel
    sessions, delays crash recovery until a later SessionStart after that hour, and means a live but
    idle session older than one hour can be swept and lose its Checkpoint and injected-id tracking.
-2. Recall #1 — Preferences: `mnemosyne recall "user preferences workflow rules" 5 --json`.
-3. Recall #2 — Project Facts: `mnemosyne recall "[project: <name>] <name>" 5 --json`.
-4. Filter both by Score Floor, drop raw-transcript-looking noise (`[USER]`/`[ASSISTANT]` prefixes),
-   dedupe, render one block, hard cap 1500 chars:
+2. Recall #1 — Preferences: `mnemosyne recall "user preferences workflow rules" 10 --json`.
+3. Recall #2 — Project Facts: `mnemosyne recall "[project: <name>] <name>" 10 --json`.
+4. Keep only global `preference` results in the first group and exact Project
+   Tags in the second. Prefer Mnemosyne's lexical relevance score over its
+   recency-decayed combined score, apply the Score Floor, drop transcript and
+   reasoning noise (`[USER]`, `[ASSISTANT]`, `<think>`, and `[MEMORIA ...]`
+   prefixes), suppress exact and near-duplicate content, render one block, and
+   hard cap it at 1500 chars:
 
 ```
 <mnemosyne-memories>
@@ -93,9 +100,15 @@ Use /recall for deeper memory search.
 Gates, in order — any failure means inject nothing:
 
 1. Prompt ≥ 20 chars and not command-like (`/`-prefixed, shell paste heuristic).
-2. `mnemosyne recall "<prompt truncated to 400 chars>" 5 --json`.
-3. Score Floor 0.50 (config `prompt_score_floor`), keep top 3, drop anything already injected this
-   session (tracked in session state), drop transcript-noise entries.
+2. `mnemosyne recall "<prompt truncated to 400 chars>" 10 --json`.
+3. Drop transcript/reasoning noise and near-duplicates. When `rerank_url` is
+   configured, POST the candidates to TEI's `/rerank`, order by normalized
+   cross-encoder score, and apply `rerank_score_floor` (default 0.20). Before
+   either ranking path, reject any Memory carrying a Project Tag for a project
+   other than the current one. A failed, invalid, or timed-out request falls
+   back to Mnemosyne's lexical relevance, `prompt_score_floor` 0.50, and the
+   80%-of-best cutoff. Keep at most 3 and drop anything already injected this
+   session (tracked in session state).
 4. Cap 800 chars.
 
 Survivors are wrapped via `additionalContext` using the prompt-specific heading:
@@ -118,9 +131,11 @@ Expected common case: silence.
 2. Compute Transcript Delta from the Checkpoint (message index into the JSONL transcript).
    Compaction detection: transcript shorter than Checkpoint → treat as fresh from index 0 (hindsight's trick).
 3. Serialize the Delta compactly (role + text, tool results truncated, injected blocks stripped).
-4. One OpenRouter chat call (default model `google/gemini-3.5-flash-lite`, config `llm_model`;
-   key from `OPENROUTER_API_KEY` env or config `openrouter_api_key`). Prompt asks for **0–5 Facts**
-   as strict JSON, with `max_tokens: 2048`:
+4. One OpenAI-compatible chat call (endpoint `llm_base_url`, model
+   `llm_model`, key `llm_api_key`; `llm_env_file` can share Mnemosyne's
+   `MNEMOSYNE_LLM_*` settings). Legacy OpenRouter settings remain a fallback.
+   The prompt asks for **0–5 Facts**
+   as strict JSON, with `max_tokens: 512` by default and a hard 2048 cap:
 
 ```json
 {"facts": [{"content": "...", "kind": "preference|decision|fact|lesson",
@@ -225,6 +240,10 @@ Idempotent in both directions; running install twice upgrades in place.
 ```json
 {
   "llm_model": "google/gemini-3.5-flash-lite",
+  "llm_base_url": "https://openrouter.ai/api/v1",
+  "llm_api_key": "",
+  "llm_env_file": "",
+  "llm_max_tokens": 512,
   "openrouter_api_key": "",
   "extract_every_n_turns": 10,
   "prompt_score_floor": 0.50,
@@ -232,7 +251,10 @@ Idempotent in both directions; running install twice upgrades in place.
   "session_inject_max_chars": 1500,
   "prompt_inject_max_chars": 800,
   "prompt_min_chars": 20,
-  "recall_top_k": 5,
+  "recall_top_k": 10,
+  "rerank_url": "",
+  "rerank_score_floor": 0.20,
+  "rerank_timeout_seconds": 1.0,
   "dedup_score": 0.50,
   "mnemosyne_timeout_seconds": 8.0,
   "debug": false
@@ -243,7 +265,9 @@ Idempotent in both directions; running install twice upgrades in place.
 byte-equivalent in content to `hooks/lib/common.py`'s `DEFAULT_CONFIG`, which remains the runtime
 source of truth; a test pins the two together so they cannot drift.
 
-Env overrides: `MNEMOSYNE_HOOKS_<UPPER_SNAKE_KEY>`; `OPENROUTER_API_KEY` beats the config key.
+Env overrides: `MNEMOSYNE_HOOKS_<UPPER_SNAKE_KEY>`. The optional env file
+loads only model, base URL, and API key. `OPENROUTER_API_KEY` remains a legacy
+override for `openrouter_api_key`.
 Mnemosyne wrappers also accept the caller's remaining hook budget and reserve one second of headroom;
 the configured timeout is always clamped below that budget.
 
@@ -263,6 +287,7 @@ mnemosyne-hooks/
 │   ├── recall/SKILL.md
 │   └── forget/SKILL.md
 ├── config.defaults.json
+├── systemd/mnemosyne-rerank.container
 ├── SPEC.md  CONTEXT.md  README.md
 ├── docs/adr/
 └── tickets/                # filesystem ticket tracking, see tickets/README.md
@@ -287,9 +312,9 @@ mnemosyne-hooks/
 
 | # | Decision | Why |
 |---|---|---|
-| 1 | CLI transport, no daemon/MCP/HTTP | mnemosyne has no HTTP write API; CLI is its own blessed integration pattern (`integrations/zero/`); zero moving parts. See ADR-0001. |
+| 1 | CLI transport for Mnemosyne, no MCP | mnemosyne has no HTTP write API; CLI is its blessed integration pattern (`integrations/zero/`). Optional TEI HTTP is read-path ranking only and fails open. See ADR-0001. |
 | 2 | SessionStart + gated per-prompt injection | Stable prefs at start; relevance without context pollution per prompt. |
-| 3 | LLM Extraction over verbatim capture | Verbatim is the proven noise source (hermes provider). Sub-cent OpenRouter calls, turn-gated. See ADR-0002. |
+| 3 | LLM Extraction over verbatim capture | Verbatim is the proven noise source (hermes provider). Low-cost OpenAI-compatible calls are turn-gated. See ADR-0002. |
 | 4 | One bank + Project Tags | One SQLite file = litestream-friendly; cross-project recall preserved. |
 | 5 | remember/recall/forget skills, no MCP | 37 MCP tools → 3 commands covering 99% of use. |
 | 6 | Python3 stdlib hooks, bash installer | Same conclusion hindsight and pmb reached independently. |

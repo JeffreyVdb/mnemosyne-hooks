@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Mnemosyne consolidation across sessions
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/mnemosyne/llm.env
+ExecStart=%h/.local/bin/mnemosyne sleep --all-sessions
+Nice=10
+IOSchedulingClass=idle

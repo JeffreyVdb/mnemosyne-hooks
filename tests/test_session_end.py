@@ -425,6 +425,7 @@ class SessionEndTests(unittest.TestCase):
             _body: bytes,
             _api_key: str,
             _timeout_seconds: float,
+            _url: str,
         ) -> str:
             request_calls.append(1)
             entered.set()

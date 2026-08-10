@@ -1,5 +1,9 @@
 {
   "llm_model": "google/gemini-3.5-flash-lite",
+  "llm_base_url": "https://openrouter.ai/api/v1",
+  "llm_api_key": "",
+  "llm_env_file": "",
+  "llm_max_tokens": 512,
   "openrouter_api_key": "",
   "extract_every_n_turns": 10,
   "prompt_score_floor": 0.5,
@@ -7,7 +11,10 @@
   "session_inject_max_chars": 1500,
   "prompt_inject_max_chars": 800,
   "prompt_min_chars": 20,
-  "recall_top_k": 5,
+  "recall_top_k": 10,
+  "rerank_url": "",
+  "rerank_score_floor": 0.2,
+  "rerank_timeout_seconds": 1.0,
   "dedup_score": 0.5,
   "mnemosyne_timeout_seconds": 8.0,
   "debug": false

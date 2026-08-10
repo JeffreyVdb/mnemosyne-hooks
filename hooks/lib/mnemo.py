@@ -114,7 +114,7 @@ def recall(
     timeout_seconds: float | None = None,
     caller_budget_seconds: float = _DEFAULT_CALLER_BUDGET_SECONDS,
 ) -> list[dict[str, Any]]:
-    """Recall normalized {id, content, score} results, or [] on failure."""
+    """Recall normalized results, including local ranking metadata when present."""
     try:
         if not isinstance(query, str) or not query.strip():
             return []
@@ -143,9 +143,23 @@ def recall(
                 score = float(item.get("score", 0.0))
             except (TypeError, ValueError):
                 score = 0.0
-            results.append(
-                {"id": str(memory_id), "content": content, "score": score}
-            )
+            normalized: dict[str, Any] = {
+                "id": str(memory_id),
+                "content": content,
+                "score": score,
+            }
+            for key in ("source", "scope"):
+                value = item.get(key)
+                if isinstance(value, str):
+                    normalized[key] = value
+            for key in ("keyword_score", "dense_score"):
+                try:
+                    value = float(item[key])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if math.isfinite(value):
+                    normalized[key] = value
+            results.append(normalized)
         return results
     except Exception as exc:
         debug_log("mnemosyne recall wrapper failed", error=exc)

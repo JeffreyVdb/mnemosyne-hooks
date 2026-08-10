@@ -1,0 +1,27 @@
+[Unit]
+Description=Local cross-encoder reranker for mnemosyne-hooks
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+ContainerName=mnemosyne-rerank
+Image=ghcr.io/huggingface/text-embeddings-inference@sha256:8de25e75ce39617f17f2f6c77d60a4f75b65e779ed5005420eb1400072a15c1c
+Pull=never
+PublishPort=127.0.0.1:8082:80
+Exec=--model-id cross-encoder/ms-marco-MiniLM-L-6-v2 --revision c5ee24cb16019beea0893ab7796b1df96625c6b8
+Environment=RAYON_NUM_THREADS=8
+Environment=OMP_NUM_THREADS=8
+Volume=/var/lib/hindsight/tei/rerank:/data:Z
+Notify=healthy
+HealthCmd=curl -sf http://127.0.0.1:80/health || exit 1
+HealthInterval=30s
+HealthRetries=5
+HealthStartPeriod=600s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target

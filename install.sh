@@ -65,19 +65,32 @@ export MNH_CODEX_ROOT="$codex_root"
 export MNH_TIMESTAMP="$timestamp"
 
 if (( ! uninstall )); then
-    if [[ -z "${OPENROUTER_API_KEY:-}" ]]; then
+    if [[ -z "${MNEMOSYNE_HOOKS_LLM_API_KEY:-${MNEMOSYNE_LLM_API_KEY:-${OPENROUTER_API_KEY:-}}}" ]]; then
         has_config_key="$(python3 - "$install_root/config.json" <<'PY'
 import json
+import os
 import sys
 try:
     value = json.load(open(sys.argv[1], encoding="utf-8"))
-    print("yes" if isinstance(value, dict) and value.get("openrouter_api_key") else "no")
+    configured = isinstance(value, dict) and bool(
+        value.get("llm_api_key") or value.get("openrouter_api_key")
+    )
+    if isinstance(value, dict) and not configured and value.get("llm_env_file"):
+        path = os.path.expanduser(str(value["llm_env_file"]))
+        try:
+            for line in open(path, encoding="utf-8"):
+                if line.startswith("MNEMOSYNE_LLM_API_KEY=") and line.split("=", 1)[1].strip():
+                    configured = True
+                    break
+        except OSError:
+            pass
+    print("yes" if configured else "no")
 except (OSError, ValueError):
     print("no")
 PY
 )"
         if [[ "$has_config_key" == no ]]; then
-            printf 'Warning: no OPENROUTER_API_KEY is configured; automatic Extraction is disabled until one is set.\n' >&2
+            printf 'Warning: no LLM API key is configured; automatic Extraction is disabled until one is set.\n' >&2
         fi
     fi
 
@@ -105,7 +118,8 @@ PY
 fi
 
 if (( do_claude )); then
-    export MNH_ACTION="$([[ "$uninstall" == 1 ]] && printf uninstall || printf install)"
+    MNH_ACTION="$([[ "$uninstall" == 1 ]] && printf uninstall || printf install)"
+    export MNH_ACTION
     python3 - <<'PY'
 import json
 import os
@@ -340,7 +354,8 @@ PY
 fi
 
 if (( do_codex )); then
-    export MNH_ACTION="$([[ "$uninstall" == 1 ]] && printf uninstall || printf install)"
+    MNH_ACTION="$([[ "$uninstall" == 1 ]] && printf uninstall || printf install)"
+    export MNH_ACTION
     python3 - <<'PY'
 import hashlib
 import json

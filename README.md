@@ -1,13 +1,17 @@
 # mnemosyne-hooks
 
 `mnemosyne-hooks` adds lightweight, automatic memory to Claude Code and Codex.
-It uses the `mnemosyne` CLI and one default Mnemosyne bank—there is no daemon,
-HTTP service, or MCP server to run.
+It uses the `mnemosyne` CLI and one default Mnemosyne bank. There is no MCP
+server and no required daemon; an optional local TEI cross-encoder can improve
+per-prompt ranking without making a paid or generative LLM call.
 
 The read path recalls global user preferences and facts for the current project
 at session start, then makes a second, gated recall attempt for sufficiently
-long prompts. The write path is deliberately conservative: a Stop hook sends
-transcript deltas to OpenRouter every configured number of turns and stores
+long prompts. When configured, the local TEI service reranks those candidates
+against the prompt and drops hits below its relevance floor. If TEI is disabled
+or unavailable, the hook falls back to Mnemosyne's lexical relevance score and
+an 80%-of-best cutoff. The write path is deliberately conservative: a Stop hook sends
+transcript deltas to a configured OpenAI-compatible chat endpoint every configured number of turns and stores
 only 0–5 locally validated, durable Facts. It does not store verbatim
 conversation dumps. Claude Code also gets a SessionEnd flush; Codex does not,
 because its SessionEnd budget is too small for an LLM call. The next session's
@@ -21,7 +25,16 @@ Prerequisites:
 
 - Python 3 (`python3` must be on `PATH`).
 - Mnemosyne installed separately (`mnemosyne` must be on `PATH`). This project
-  does not install or manage Mnemosyne.
+  does not install or manage Mnemosyne. For fully local semantic recall, install
+  the embeddings extra rather than the lexical-only base package:
+
+  ```sh
+  uv tool install 'mnemosyne-memory[embeddings]==3.15.1'
+  ```
+
+  This adds in-process `fastembed` and `sqlite-vec`; it does not add a daemon or
+  paid model call. The base package still works, but may fall back to lexical
+  recall whose scores are usually below this project's default injection floors.
 - An existing `~/.claude/` and/or `~/.codex/` directory for the agent(s) to be
   configured. The installer skips an agent whose home directory does not yet
   exist; it does not create those agent roots.
@@ -55,10 +68,59 @@ unrelated settings are preserved. A changed JSON/TOML config gets a
 timestamped `.bak.<timestamp>` backup once per file per run; backups are
 retained by uninstall.
 
-Automatic extraction requires an OpenRouter API key. Set `OPENROUTER_API_KEY`
-in the environment, or add `openrouter_api_key` to the installed config. If
-neither is present, installation warns and the read path still works, but the
-automatic write path is disabled until a key is supplied.
+Automatic extraction requires an OpenAI-compatible endpoint, model, and API
+key. Configure `llm_base_url`, `llm_model`, and `llm_api_key`, or point
+`llm_env_file` at a mode-0600 file containing the corresponding
+`MNEMOSYNE_LLM_*` variables. The latter can be shared with Mnemosyne Sleep.
+The legacy OpenRouter defaults and `openrouter_api_key` remain supported. With
+no key, installation warns and only automatic extraction is disabled.
+
+### Optional local TEI reranker
+
+The repository includes `systemd/mnemosyne-rerank.container`, a rootful Podman
+Quadlet pinned to TEI 1.8 and `cross-encoder/ms-marco-MiniLM-L-6-v2`. It listens
+only on `127.0.0.1:8082` and reuses the model cache at
+`/var/lib/hindsight/tei/rerank`. Install it separately from the agent hooks:
+
+```sh
+sudo install -m 0644 systemd/mnemosyne-rerank.container /etc/containers/systemd/
+sudo systemctl daemon-reload
+sudo systemctl start mnemosyne-rerank.service
+```
+
+Then set these values in `~/.mnemosyne-hooks/config.json`:
+
+```json
+{
+  "rerank_url": "http://127.0.0.1:8082/rerank",
+  "rerank_score_floor": 0.20,
+  "rerank_timeout_seconds": 1.0
+}
+```
+
+The service used about 1.3 GB peak RAM in a local measurement. A failure or
+timeout is silent and uses the lexical fallback, so agent prompting is never
+dependent on the service.
+
+### Optional daily Sleep
+
+Sleep consolidates working memories older than half Mnemosyne's working-memory
+TTL (84 hours with the default 168-hour TTL), marks the originals as processed,
+and never pays to summarize the same rows again. Install and enable the user
+timer with:
+
+```sh
+install -Dm0644 systemd/user/mnemosyne-sleep.service ~/.config/systemd/user/mnemosyne-sleep.service
+install -Dm0644 systemd/user/mnemosyne-sleep.timer ~/.config/systemd/user/mnemosyne-sleep.timer
+systemctl --user daemon-reload
+systemctl --user enable --now mnemosyne-sleep.timer
+```
+
+The service reads `~/.config/mnemosyne/llm.env` and runs
+`mnemosyne sleep --all-sessions` daily at 12:30. For cost-sensitive operation,
+set `MNEMOSYNE_LLM_MAX_TOKENS=512`, a hard budget on the provider key, and
+`MNEMOSYNE_SLEEP_MODEL_REFRESH_ENABLED=false` to avoid the optional second LLM
+pass for canonical-model proposals.
 
 ## Fresh-machine walkthrough
 
@@ -71,9 +133,9 @@ paths and flags implemented by `install.sh`.
    contains `install.sh`. If an agent home directory is absent, start that
    agent once so its `~/.claude/` or `~/.codex/` directory exists, then return
    to this directory.
-3. If automatic extraction is wanted, set `OPENROUTER_API_KEY` in the
-   environment before using the hooks. Otherwise continue with read-only
-   recall and add the key later to `~/.mnemosyne-hooks/config.json`.
+3. If automatic extraction is wanted, configure the OpenAI-compatible LLM
+   settings described above. Otherwise continue with read-only recall and add
+   the key later.
 4. Run the install one-liner: `./install.sh`.
 5. Confirm that `~/.mnemosyne-hooks/scripts/` and
    `~/.mnemosyne-hooks/config.json` exist. For each existing agent root,
@@ -89,7 +151,8 @@ paths and flags implemented by `install.sh`.
    narration. With Claude Code, ending the session also invokes the flush.
 8. In a later session, check that the stored Fact can be found with `/recall`.
    This is an end-to-end check of the live agent, Mnemosyne, and—when saving is
-   enabled—OpenRouter. Do not treat an empty result on a new bank as an error.
+   enabled—the configured LLM endpoint. Do not treat an empty result on a new
+   bank as an error.
 
 The installer itself does not create `~/.mnemosyne-hooks/state/`; hooks create
 that directory when they first persist session state. It contains per-session
@@ -102,8 +165,12 @@ Edit `~/.mnemosyne-hooks/config.json`. The installer creates it from
 keys are ignored. JSON values with the wrong type fall back to their defaults.
 Environment overrides use
 `MNEMOSYNE_HOOKS_<UPPER_SNAKE_KEY>`; environment values are converted to the
-setting's type. A non-empty `OPENROUTER_API_KEY` takes precedence over both the
-config value and `MNEMOSYNE_HOOKS_OPENROUTER_API_KEY`.
+setting's type. The optional `llm_env_file` supplies only
+`MNEMOSYNE_LLM_MODEL`, `MNEMOSYNE_LLM_BASE_URL`,
+`MNEMOSYNE_LLM_API_KEY`, and `MNEMOSYNE_LLM_MAX_TOKENS`; explicit
+`MNEMOSYNE_HOOKS_*` overrides still win.
+`OPENROUTER_API_KEY` is retained as a legacy override for
+`openrouter_api_key`.
 
 The loader validates types. The “effective range” column also records clamps
 made by the hooks; score floors are expected to be in the normal 0–1 score
@@ -111,15 +178,22 @@ scale, but the loader does not clamp them.
 
 | Key | Meaning | Default | Accepted type / effective range |
 | --- | --- | ---: | --- |
-| `llm_model` | OpenRouter model identifier used for Fact extraction. | `"google/gemini-3.5-flash-lite"` | Non-empty string accepted as an OpenRouter model identifier; the loader does not enforce non-empty. |
-| `openrouter_api_key` | OpenRouter credential for automatic Fact extraction. | `""` | Empty string or a valid OpenRouter API-key string; empty means extraction is disabled. Keep credentials out of shared files when possible. |
+| `llm_model` | Model identifier used for Fact extraction. | `"google/gemini-3.5-flash-lite"` | String accepted by the configured endpoint; the loader does not enforce non-empty. |
+| `llm_base_url` | OpenAI-compatible API root; `/chat/completions` is appended. | `"https://openrouter.ai/api/v1"` | Non-empty URL string. A full `/chat/completions` URL is also accepted. |
+| `llm_api_key` | Preferred generic credential for automatic Fact extraction. | `""` | Empty string or API-key string. Prefer `llm_env_file` over shared JSON. |
+| `llm_env_file` | Optional shared Mnemosyne environment file. | `""` | Path string; `~` is expanded. Only the documented `MNEMOSYNE_LLM_*` values are read. |
+| `llm_max_tokens` | Maximum output tokens for automatic Fact extraction. | `512` | Integer; effective range `1–2048`. The env-file form is `MNEMOSYNE_LLM_MAX_TOKENS`. |
+| `openrouter_api_key` | Legacy OpenRouter credential, used only when `llm_api_key` is empty. | `""` | Empty string or OpenRouter API-key string. |
 | `extract_every_n_turns` | Number of completed turns between Stop-hook extraction attempts. | `10` | Integer; effective minimum is `1`. |
-| `prompt_score_floor` | Minimum recall score for gated per-prompt injection. | `0.50` | Number; meaningful range `0.0–1.0`; not clamped by the loader. |
+| `prompt_score_floor` | Minimum recall score for gated per-prompt injection when TEI is disabled or unavailable. | `0.50` | Number; meaningful range `0.0–1.0`; not clamped by the loader. |
 | `session_score_floor` | Minimum recall score for session-start injection. | `0.35` | Number; meaningful range `0.0–1.0`; not clamped by the loader. |
 | `session_inject_max_chars` | Maximum size of the session-start memory block. | `1500` | Integer; effective range `0–1500` because the hook has a hard 1500-character cap. |
 | `prompt_inject_max_chars` | Maximum size of the per-prompt memory block. | `800` | Integer; effective range `0–800` because the hook has a hard 800-character cap. |
 | `prompt_min_chars` | Minimum non-whitespace prompt length before recall is attempted. | `20` | Integer; effective minimum is `0`. Slash-prefixed and shell-like prompts are still skipped. |
-| `recall_top_k` | Number of Mnemosyne results requested for session and prompt recall. | `5` | Integer; effective minimum is `1`. Prompt injection then keeps at most its built-in top 3. |
+| `recall_top_k` | Number of Mnemosyne candidates requested before local filtering and reranking. | `10` | Integer; effective minimum is `1`. Prompt injection then keeps at most its built-in top 3. |
+| `rerank_url` | Optional TEI `/rerank` endpoint used for per-prompt candidates. | `""` | String; empty disables TEI. Prefer a loopback URL because recalled memory content is sent to this endpoint. |
+| `rerank_score_floor` | Minimum normalized TEI score for per-prompt injection. | `0.20` | Number; meaningful range `0.0–1.0`; used only after a successful TEI response. The default favors precision; use `/recall` for broad searches. |
+| `rerank_timeout_seconds` | HTTP timeout for the optional TEI request. | `1.0` | Finite positive number; also capped by the prompt hook's remaining wall-time budget. |
 | `dedup_score` | Recall score at or above which a newly extracted Fact is treated as already stored. | `0.50` | Number; extraction clamps the effective value to `0.0–1.0`. |
 | `mnemosyne_timeout_seconds` | Timeout for each Mnemosyne CLI call. | `8.0` | Finite number greater than `0`; effective calls are clamped to at least `0.1` seconds and below the caller budget with one second of headroom. |
 | `debug` | Enables diagnostic logging. | `false` | Boolean (`true`/`false`; environment forms also accept `1/0`, `yes/no`, and `on/off`). |
@@ -235,8 +309,8 @@ The log is created only when debug logging is enabled and rotates to
 
 - `mnemosyne ... failed`, including the CLI exit code and stderr;
 - `SessionStart recall failed` or `UserPromptSubmit recall failed`;
-- `OpenRouter API key missing; extraction disabled`;
-- `OpenRouter extraction request failed` or `OpenRouter response validation failed`;
+- `LLM API key missing; extraction disabled`;
+- `LLM extraction request failed` or `LLM response validation failed`;
 - `Stop extraction total wall time` and `SessionEnd Flush total wall time`.
 
 Common cases:
@@ -257,4 +331,4 @@ Common cases:
   narration.
 
 All hooks are failure-safe and should leave the agent's session usable even
-when Mnemosyne, OpenRouter, or a config file is unavailable.
+when Mnemosyne, the configured LLM endpoint, or a config file is unavailable.

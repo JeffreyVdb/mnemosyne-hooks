@@ -435,7 +435,7 @@ class StopExtractTests(unittest.TestCase):
             self.assertEqual(first_output + second_output, "")
             request.assert_not_called()
             self.assertEqual(
-                messages.count("OpenRouter API key missing; extraction disabled"),
+                messages.count("LLM API key missing; extraction disabled"),
                 1,
             )
             self.assertEqual(saved["checkpoint"], 0)
@@ -664,6 +664,7 @@ class StopExtractTests(unittest.TestCase):
             body: bytes,
             _api_key: str,
             _timeout_seconds: float,
+            _url: str,
         ) -> str:
             captured.append(json.loads(body))
             return _openrouter_response([])
@@ -693,15 +694,18 @@ class StopExtractTests(unittest.TestCase):
         self,
     ) -> None:
         bodies: list[dict[str, object]] = []
+        urls: list[str] = []
 
         def capture(
             body: bytes,
             _api_key: str,
             timeout_seconds: float,
+            url: str,
         ) -> str:
             self.assertGreater(timeout_seconds, 0)
             self.assertLess(timeout_seconds, stop_extract.HOOK_BUDGET_SECONDS)
             bodies.append(json.loads(body))
+            urls.append(url)
             return _openrouter_response([])
 
         with tempfile.TemporaryDirectory() as directory:
@@ -718,6 +722,9 @@ class StopExtractTests(unittest.TestCase):
                     config=_config(
                         extract_every_n_turns=1,
                         llm_model="vendor/test-model",
+                        llm_base_url="https://litellm.example/v1/",
+                        llm_api_key="generic-test-key",
+                        openrouter_api_key="",
                     ),
                 )
 
@@ -730,7 +737,11 @@ class StopExtractTests(unittest.TestCase):
         )
         self.assertEqual(common.DEFAULT_CONFIG["dedup_score"], 0.50)
         self.assertEqual(request["model"], "vendor/test-model")
-        self.assertEqual(request["max_tokens"], 2048)
+        self.assertEqual(
+            urls,
+            ["https://litellm.example/v1/chat/completions"],
+        )
+        self.assertEqual(request["max_tokens"], 512)
         self.assertIs(schema_wrapper["strict"], True)
         self.assertEqual(facts_schema["minItems"], 0)
         self.assertEqual(facts_schema["maxItems"], 5)
@@ -894,6 +905,7 @@ class StopExtractTests(unittest.TestCase):
             body: bytes,
             _api_key: str,
             _timeout_seconds: float,
+            _url: str,
         ) -> str:
             captured_body.append(json.loads(body))
             return _openrouter_response([fact])
@@ -981,6 +993,7 @@ class StopExtractTests(unittest.TestCase):
             body: bytes,
             _api_key: str,
             _timeout_seconds: float,
+            _url: str,
         ) -> str:
             captured.append(json.loads(body)["messages"][1]["content"])
             return _openrouter_response([])
@@ -1022,6 +1035,7 @@ class StopExtractTests(unittest.TestCase):
             _body: bytes,
             _api_key: str,
             _timeout_seconds: float,
+            _url: str,
         ) -> str:
             nonlocal calls
             with calls_lock:

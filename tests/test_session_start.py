@@ -298,6 +298,82 @@ class SessionStartPayloadTests(unittest.TestCase):
             [["boundary"], []],
         )
 
+    def test_filter_drops_reasoning_and_memoria_noise_and_reranks_lexically(self) -> None:
+        groups = session_start.filter_memories(
+            [
+                [
+                    {
+                        "id": "think",
+                        "content": "<think> hidden reasoning",
+                        "score": 0.99,
+                        "keyword_score": 0.99,
+                    },
+                    {
+                        "id": "memoria",
+                        "content": "[MEMORIA facts] generated metric",
+                        "score": 0.99,
+                        "keyword_score": 0.99,
+                    },
+                    {
+                        "id": "combined-first",
+                        "content": "High combined score, weaker lexical match.",
+                        "score": 0.95,
+                        "keyword_score": 0.55,
+                    },
+                    {
+                        "id": "lexical-first",
+                        "content": "Lower combined score, stronger lexical match.",
+                        "score": 0.60,
+                        "keyword_score": 0.90,
+                    },
+                ]
+            ],
+            0.50,
+        )
+
+        self.assertEqual(
+            [memory["id"] for memory in groups[0]],
+            ["lexical-first", "combined-first"],
+        )
+
+    def test_filter_keeps_stronger_wording_of_near_duplicate_memories(self) -> None:
+        groups = session_start.filter_memories(
+            [
+                [
+                    {
+                        "id": "stronger",
+                        "content": (
+                            "Implementation tickets always use a pull request workflow "
+                            "so CodeRabbit can review the changes, then move to QA."
+                        ),
+                        "score": 0.60,
+                        "keyword_score": 0.90,
+                    },
+                    {
+                        "id": "duplicate",
+                        "content": (
+                            "Always use pull requests for implementation tickets so "
+                            "CodeRabbit reviews them, then move the ticket to QA."
+                        ),
+                        "score": 0.95,
+                        "keyword_score": 0.70,
+                    },
+                    {
+                        "id": "distinct",
+                        "content": "Never pipe a remote install script into a shell.",
+                        "score": 0.80,
+                        "keyword_score": 0.80,
+                    },
+                ]
+            ],
+            0.50,
+        )
+
+        self.assertEqual(
+            [memory["id"] for memory in groups[0]],
+            ["stronger", "distinct"],
+        )
+
     def test_1500_character_cap_is_hard_even_if_config_is_higher(self) -> None:
         payload = {
             "session_id": "cap-session",
