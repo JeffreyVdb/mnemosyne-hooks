@@ -6,7 +6,6 @@ import io
 import json
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +16,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from hooks import prompt_recall
-from hooks.lib import common, state
+from hooks.lib import common
 
 
 def _config(**overrides: object) -> dict[str, object]:
@@ -126,7 +125,9 @@ class PromptRecallTests(unittest.TestCase):
         self.assertEqual(output, "")
         run.assert_not_called()
 
-    def test_relevant_memory_uses_json_wire_format_and_is_injected_once(self) -> None:
+    def test_relevant_memory_uses_json_wire_format_and_reinjects_every_prompt(
+        self,
+    ) -> None:
         prompt = "Explain the durable project decision in detail. " + "x" * 450
         memories = [
             {
@@ -163,7 +164,6 @@ class PromptRecallTests(unittest.TestCase):
                 second_output,
                 state_dir=directory,
             )
-            saved = state.load_state("prompt-session", directory)
 
         document = json.loads(first_output.getvalue())
         block = document["hookSpecificOutput"]["additionalContext"]
@@ -179,8 +179,7 @@ class PromptRecallTests(unittest.TestCase):
         self.assertEqual(block.count("</mnemosyne-memories>"), 1)
         self.assertNotIn("</MnEmOsYnE-MeMoRiEs>", block)
         self.assertIn("&lt;/MnEmOsYnE-MeMoRiEs>", block)
-        self.assertEqual(second_output.getvalue(), "")
-        self.assertEqual(saved["injected_ids"], ["decision-1"])
+        self.assertEqual(second_output.getvalue(), first_output.getvalue())
         self.assertEqual(recall.call_count, 2)
         self.assertEqual(recall.call_args_list[0].args, (prompt[:400], 10))
         self.assertLess(
@@ -263,7 +262,7 @@ class PromptRecallTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertIn("This repository permits", block)
 
-    def test_failed_stdout_write_rolls_back_id_for_the_next_hook(self) -> None:
+    def test_failed_stdout_write_is_failure_safe_and_retry_injects(self) -> None:
         class BrokenOutput(io.StringIO):
             def write(self, _value: str) -> int:
                 raise BrokenPipeError("closed hook stdout")
@@ -293,7 +292,6 @@ class PromptRecallTests(unittest.TestCase):
                 BrokenOutput(),
                 state_dir=directory,
             )
-            after_failure = state.load_state("prompt-session", directory)
 
             retry_output = io.StringIO()
             retry_result = prompt_recall.main(
@@ -303,10 +301,8 @@ class PromptRecallTests(unittest.TestCase):
                 retry_output,
                 state_dir=directory,
             )
-            after_retry = state.load_state("prompt-session", directory)
 
         self.assertEqual(failed_result, 0)
-        self.assertEqual(after_failure["injected_ids"], [])
         self.assertEqual(retry_result, 0)
         self.assertIn(
             "This memory must remain eligible.",
@@ -314,12 +310,8 @@ class PromptRecallTests(unittest.TestCase):
                 "additionalContext"
             ],
         )
-        self.assertEqual(
-            after_retry["injected_ids"],
-            ["retry-after-broken-pipe"],
-        )
 
-    def test_failed_stdout_flush_also_rolls_back_reserved_id(self) -> None:
+    def test_failed_stdout_flush_is_failure_safe(self) -> None:
         class BrokenFlushOutput(io.StringIO):
             def flush(self) -> None:
                 raise BrokenPipeError("closed hook stdout")
@@ -350,10 +342,8 @@ class PromptRecallTests(unittest.TestCase):
                 BrokenFlushOutput(),
                 state_dir=directory,
             )
-            saved = state.load_state("prompt-session", directory)
 
         self.assertEqual(result, 0)
-        self.assertEqual(saved["injected_ids"], [])
 
     def test_mnemosyne_failure_is_silent_exit_zero_and_logs_wall_time(self) -> None:
         output = io.StringIO()
@@ -608,7 +598,7 @@ class PromptRecallTests(unittest.TestCase):
         ]
         self.assertIn("Local fallback survives.", block)
 
-    def test_noise_is_filtered_before_only_top_three_survivors_are_injected(
+    def test_noise_is_filtered_before_only_top_five_survivors_are_injected(
         self,
     ) -> None:
         memories = [
@@ -618,9 +608,11 @@ class PromptRecallTests(unittest.TestCase):
                 "score": 0.99,
             },
             {"id": "one", "content": "First relevant fact.", "score": 0.90},
-            {"id": "two", "content": "Second relevant fact.", "score": 0.80},
-            {"id": "three", "content": "Third relevant fact.", "score": 0.73},
-            {"id": "four", "content": "Fourth relevant fact.", "score": 0.60},
+            {"id": "two", "content": "Second relevant fact.", "score": 0.86},
+            {"id": "three", "content": "Third relevant fact.", "score": 0.82},
+            {"id": "four", "content": "Fourth relevant fact.", "score": 0.78},
+            {"id": "five", "content": "Fifth relevant fact.", "score": 0.76},
+            {"id": "six", "content": "Sixth relevant fact.", "score": 0.74},
             {
                 "id": "weak",
                 "content": "Below the floor.",
@@ -648,7 +640,6 @@ class PromptRecallTests(unittest.TestCase):
                 output,
                 state_dir=directory,
             )
-            saved = state.load_state("prompt-session", directory)
 
         block = json.loads(output.getvalue())["hookSpecificOutput"][
             "additionalContext"
@@ -656,12 +647,13 @@ class PromptRecallTests(unittest.TestCase):
         self.assertIn("First relevant fact.", block)
         self.assertIn("Second relevant fact.", block)
         self.assertIn("Third relevant fact.", block)
-        self.assertNotIn("Fourth relevant fact.", block)
+        self.assertIn("Fourth relevant fact.", block)
+        self.assertIn("Fifth relevant fact.", block)
+        self.assertNotIn("Sixth relevant fact.", block)
         self.assertNotIn("transcript dump", block)
         self.assertNotIn("Below the floor.", block)
-        self.assertEqual(saved["injected_ids"], ["one", "two", "three"])
 
-    def test_prompt_injection_has_an_absolute_800_character_cap(self) -> None:
+    def test_prompt_injection_has_an_absolute_2000_character_cap(self) -> None:
         with (
             tempfile.TemporaryDirectory() as directory,
             mock.patch.object(
@@ -675,7 +667,7 @@ class PromptRecallTests(unittest.TestCase):
                 return_value=[
                     {
                         "id": "long",
-                        "content": "z" * 2000,
+                        "content": "z" * 4000,
                         "score": 0.95,
                     }
                 ],
@@ -693,96 +685,9 @@ class PromptRecallTests(unittest.TestCase):
         block = json.loads(output.getvalue())["hookSpecificOutput"][
             "additionalContext"
         ]
-        self.assertLessEqual(len(block), 800)
+        self.assertLessEqual(len(block), 2000)
         self.assertIn("…", block)
         self.assertTrue(block.endswith("</mnemosyne-memories>"))
-
-    def test_existing_ids_are_skipped_before_applying_the_character_cap(
-        self,
-    ) -> None:
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            mock.patch.object(
-                prompt_recall,
-                "load_config",
-                return_value=_config(prompt_inject_max_chars=180),
-            ),
-            mock.patch.object(
-                prompt_recall.mnemo,
-                "recall",
-                return_value=[
-                    {
-                        "id": "existing",
-                        "content": "e" * 500,
-                        "score": 0.95,
-                    },
-                    {
-                        "id": "fresh",
-                        "content": "Fresh fact must survive.",
-                        "score": 0.90,
-                    },
-                ],
-            ),
-        ):
-            state.add_injected_ids("prompt-session", ["existing"], directory)
-            output = io.StringIO()
-            prompt_recall.main(
-                io.StringIO(
-                    json.dumps(_payload("Explain the relevant project facts."))
-                ),
-                output,
-                state_dir=directory,
-            )
-            saved = state.load_state("prompt-session", directory)
-
-        block = json.loads(output.getvalue())["hookSpecificOutput"][
-            "additionalContext"
-        ]
-        self.assertNotIn("e" * 20, block)
-        self.assertIn("Fresh fact must survive.", block)
-        self.assertEqual(saved["injected_ids"], ["existing", "fresh"])
-
-    def test_idless_results_are_dropped_before_the_character_cap(self) -> None:
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            mock.patch.object(
-                prompt_recall,
-                "load_config",
-                return_value=_config(prompt_inject_max_chars=180),
-            ),
-            mock.patch.object(
-                prompt_recall.mnemo,
-                "recall",
-                return_value=[
-                    {
-                        "id": "",
-                        "content": "u" * 500,
-                        "score": 0.95,
-                    },
-                    {
-                        "id": "trackable",
-                        "content": "Trackable fact must survive.",
-                        "score": 0.90,
-                    },
-                ],
-            ),
-        ):
-            output = io.StringIO()
-            prompt_recall.main(
-                io.StringIO(
-                    json.dumps(_payload("Explain the trackable project facts."))
-                ),
-                output,
-                state_dir=directory,
-            )
-            saved = state.load_state("prompt-session", directory)
-
-        block = json.loads(output.getvalue())["hookSpecificOutput"][
-            "additionalContext"
-        ]
-        self.assertNotIn("u" * 20, block)
-        self.assertIn("Trackable fact must survive.", block)
-        self.assertEqual(saved["injected_ids"], ["trackable"])
 
     def test_claude_and_codex_payloads_share_the_json_output_contract(self) -> None:
         payloads = {
@@ -828,130 +733,6 @@ class PromptRecallTests(unittest.TestCase):
             specific = document["hookSpecificOutput"]
             self.assertEqual(specific["hookEventName"], "UserPromptSubmit")
             self.assertIsInstance(specific["additionalContext"], str)
-
-    def test_concurrent_hooks_cannot_both_inject_the_same_id(self) -> None:
-        recall_barrier = threading.Barrier(2)
-
-        def recall(
-            _query: str,
-            _top_k: int,
-            **_kwargs: object,
-        ) -> list[dict[str, object]]:
-            recall_barrier.wait(timeout=5)
-            return [
-                {
-                    "id": "shared-id",
-                    "content": "A concurrently recalled fact.",
-                    "score": 0.92,
-                }
-            ]
-
-        outputs = [io.StringIO(), io.StringIO()]
-        results: list[int] = []
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            mock.patch.object(
-                prompt_recall,
-                "load_config",
-                return_value=_config(),
-            ),
-            mock.patch.object(prompt_recall.mnemo, "recall", side_effect=recall),
-        ):
-            def invoke(index: int) -> None:
-                results.append(
-                    prompt_recall.main(
-                        io.StringIO(
-                            json.dumps(
-                                _payload("Explain the concurrent project fact.")
-                            )
-                        ),
-                        outputs[index],
-                        state_dir=directory,
-                    )
-                )
-
-            workers = [
-                threading.Thread(target=invoke, args=(index,))
-                for index in range(2)
-            ]
-            for worker in workers:
-                worker.start()
-            for worker in workers:
-                worker.join(timeout=5)
-                self.assertFalse(worker.is_alive())
-            saved = state.load_state("prompt-session", directory)
-
-        self.assertEqual(results, [0, 0])
-        self.assertEqual(
-            sum(bool(output.getvalue()) for output in outputs),
-            1,
-        )
-        self.assertEqual(saved["injected_ids"], ["shared-id"])
-
-    def test_concurrent_partial_claim_rerenders_ordered_subset_safely(self) -> None:
-        recall_barrier = threading.Barrier(2)
-
-        def recall(
-            query: str,
-            _top_k: int,
-            **_kwargs: object,
-        ) -> list[dict[str, object]]:
-            recall_barrier.wait(timeout=5)
-            unique = "alpha" if "alpha" in query else "beta"
-            return [
-                {
-                    "id": "shared",
-                    "content": "Shared overlap fact.",
-                    "score": 0.95,
-                },
-                {
-                    "id": unique,
-                    "content": f"Unique {unique} fact.",
-                    "score": 0.90,
-                },
-            ]
-
-        outputs = [io.StringIO(), io.StringIO()]
-        prompts = [
-            "Explain alpha concurrent facts.",
-            "Explain beta concurrent facts.",
-        ]
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            mock.patch.object(
-                prompt_recall,
-                "load_config",
-                return_value=_config(prompt_inject_max_chars=180),
-            ),
-            mock.patch.object(prompt_recall.mnemo, "recall", side_effect=recall),
-        ):
-            workers = [
-                threading.Thread(
-                    target=prompt_recall.main,
-                    args=(io.StringIO(json.dumps(_payload(prompt))), outputs[index]),
-                    kwargs={"state_dir": directory},
-                )
-                for index, prompt in enumerate(prompts)
-            ]
-            for worker in workers:
-                worker.start()
-            for worker in workers:
-                worker.join(timeout=5)
-                self.assertFalse(worker.is_alive())
-            saved = state.load_state("prompt-session", directory)
-
-        blocks = [
-            json.loads(output.getvalue())["hookSpecificOutput"][
-                "additionalContext"
-            ]
-            for output in outputs
-        ]
-        combined = "\n".join(blocks)
-        self.assertEqual(combined.count("Shared overlap fact."), 1)
-        self.assertEqual(combined.count("Unique alpha fact."), 1)
-        self.assertEqual(combined.count("Unique beta fact."), 1)
-        self.assertEqual(set(saved["injected_ids"]), {"shared", "alpha", "beta"})
-        self.assertEqual(len(saved["injected_ids"]), 3)
 
 
 if __name__ == "__main__":

@@ -42,7 +42,7 @@ Vocabulary: see [CONTEXT.md](./CONTEXT.md). Terms below (Fact, Extraction, Turn 
 │       └── project.py       # Project detection (git root name, cwd fallback)
 ├── config.json              # user-editable settings
 └── state/
-    ├── <session_id>.json    # session/transcript metadata, Checkpoint, turn counter, injected ids
+    ├── <session_id>.json    # session/transcript metadata, Checkpoint, turn counter
     └── hooks.log            # rotating debug log (only when debug=true)
 ```
 
@@ -72,18 +72,21 @@ escape hatch — but the default is dep-free.
    Delta (best effort, time-boxed), then delete the state file. The one-hour inactivity gate is a
    deliberate safety deviation from sweeping every older state: it avoids racing normal parallel
    sessions, delays crash recovery until a later SessionStart after that hour, and means a live but
-   idle session older than one hour can be swept and lose its Checkpoint and injected-id tracking.
+   idle session older than one hour can be swept and lose its Checkpoint.
 2. Recall #1 — Preferences: `mnemosyne recall "user preferences workflow rules" 10 --json`.
 3. Recall #2 — Project Facts: `mnemosyne recall "[project: <name>] <name>" 10 --json`.
+   Both recalls run in parallel threads; each CLI call pays a ~1s fixed startup
+   cost, so parallelism roughly halves SessionStart wall time.
 4. Keep only global `preference` results in the first group and exact Project
    Tags in the second. Prefer Mnemosyne's lexical relevance score over its
    recency-decayed combined score, apply the Score Floor, drop transcript and
    reasoning noise (`[USER]`, `[ASSISTANT]`, `<think>`, and `[MEMORIA ...]`
    prefixes), suppress exact and near-duplicate content, render one block, and
-   hard cap it at 1500 chars:
+   hard cap it at 2500 chars:
 
 ```
 <mnemosyne-memories>
+Relevant memories from past conversations (prioritize recent when conflicting). Only use memories that are directly useful to continue this conversation; ignore the rest:
 User preferences:
 - <content>            (only if any cleared the floor)
 Project '<name>':
@@ -107,21 +110,21 @@ Gates, in order — any failure means inject nothing:
    either ranking path, reject any Memory carrying a Project Tag for a project
    other than the current one. A failed, invalid, or timed-out request falls
    back to Mnemosyne's lexical relevance, `prompt_score_floor` 0.50, and the
-   80%-of-best cutoff. Keep at most 3 and drop anything already injected this
-   session (tracked in session state).
-4. Cap 800 chars.
+   80%-of-best cutoff. Keep at most 5. Every prompt re-injects its survivors —
+   there is no inject-once tracking; the preamble tells the model to ignore
+   what it does not need, and Extraction strips injected blocks so repeats
+   never feed back into storage.
+4. Cap 2000 chars.
 
 Survivors are wrapped via `additionalContext` using the prompt-specific heading:
 
 ```
 <mnemosyne-memories>
-Relevant memories:
+Relevant memories from past conversations (prioritize recent when conflicting). Only use memories that are directly useful to continue this conversation; ignore the rest:
 - <content>
 Use /recall for deeper memory search.
 </mnemosyne-memories>
 ```
-
-Expected common case: silence.
 
 ## Write path
 
@@ -247,9 +250,9 @@ Idempotent in both directions; running install twice upgrades in place.
   "openrouter_api_key": "",
   "extract_every_n_turns": 10,
   "prompt_score_floor": 0.50,
-  "session_score_floor": 0.35,
-  "session_inject_max_chars": 1500,
-  "prompt_inject_max_chars": 800,
+  "session_score_floor": 0.25,
+  "session_inject_max_chars": 2000,
+  "prompt_inject_max_chars": 2000,
   "prompt_min_chars": 20,
   "recall_top_k": 10,
   "rerank_url": "",

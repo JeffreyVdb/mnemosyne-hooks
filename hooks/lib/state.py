@@ -31,7 +31,6 @@ def default_state() -> State:
         "turns_since_extract": 0,
         "extraction_claim": "",
         "extraction_claimed_at": 0.0,
-        "injected_ids": [],
     }
 
 
@@ -83,12 +82,7 @@ def _normalized(value: Any, session_id: str = "") -> State:
         )
     except (TypeError, ValueError):
         state["extraction_claimed_at"] = 0.0
-    ids = state.get("injected_ids", [])
-    state["injected_ids"] = (
-        list(dict.fromkeys(str(item) for item in ids))
-        if isinstance(ids, list)
-        else []
-    )
+    state.pop("injected_ids", None)
     return state
 
 
@@ -417,79 +411,6 @@ def commit_claimed_checkpoint(
         debug_log("commit_claimed_checkpoint failed", error=exc)
         return False
 
-
-def add_injected_ids(
-    session_id: str,
-    memory_ids: list[str],
-    state_dir: str | os.PathLike[str] | None = None,
-) -> set[str]:
-    def add(state: State) -> State:
-        existing = [str(item) for item in state.get("injected_ids", [])]
-        state["injected_ids"] = list(
-            dict.fromkeys([*existing, *(str(item) for item in memory_ids)])
-        )
-        return state
-
-    try:
-        updated, written = _update_state(session_id, add, state_dir)
-        return set(updated["injected_ids"]) if written else set()
-    except Exception as exc:
-        debug_log("add_injected_ids failed", error=exc)
-        return set()
-
-
-def claim_injected_ids(
-    session_id: str,
-    memory_ids: list[str],
-    state_dir: str | os.PathLike[str] | None = None,
-) -> set[str]:
-    """Atomically reserve ids not previously injected in this session."""
-    claimed: list[str] = []
-
-    def claim(state: State) -> State:
-        existing = [str(item) for item in state.get("injected_ids", [])]
-        existing_set = set(existing)
-        candidates = list(
-            dict.fromkeys(str(item) for item in memory_ids if str(item))
-        )
-        claimed.extend(
-            memory_id
-            for memory_id in candidates
-            if memory_id not in existing_set
-        )
-        state["injected_ids"] = [*existing, *claimed]
-        return state
-
-    try:
-        _updated, written = _update_state(session_id, claim, state_dir)
-        return set(claimed) if written else set()
-    except Exception as exc:
-        debug_log("claim_injected_ids failed", error=exc)
-        return set()
-
-
-def release_injected_ids(
-    session_id: str,
-    memory_ids: set[str],
-    state_dir: str | os.PathLike[str] | None = None,
-) -> bool:
-    """Release ids reserved by a hook whose context write failed."""
-    released = {str(item) for item in memory_ids if str(item)}
-
-    def release(state: State) -> State:
-        state["injected_ids"] = [
-            str(item)
-            for item in state.get("injected_ids", [])
-            if str(item) not in released
-        ]
-        return state
-
-    try:
-        _updated, written = _update_state(session_id, release, state_dir)
-        return written
-    except Exception as exc:
-        debug_log("release_injected_ids failed", error=exc)
-        return False
 
 
 def delete_state(

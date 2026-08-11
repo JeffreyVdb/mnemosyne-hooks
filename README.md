@@ -186,11 +186,11 @@ scale, but the loader does not clamp them.
 | `openrouter_api_key` | Legacy OpenRouter credential, used only when `llm_api_key` is empty. | `""` | Empty string or OpenRouter API-key string. |
 | `extract_every_n_turns` | Number of completed turns between Stop-hook extraction attempts. | `10` | Integer; effective minimum is `1`. |
 | `prompt_score_floor` | Minimum recall score for gated per-prompt injection when TEI is disabled or unavailable. | `0.50` | Number; meaningful range `0.0–1.0`; not clamped by the loader. |
-| `session_score_floor` | Minimum recall score for session-start injection. | `0.35` | Number; meaningful range `0.0–1.0`; not clamped by the loader. |
-| `session_inject_max_chars` | Maximum size of the session-start memory block. | `1500` | Integer; effective range `0–1500` because the hook has a hard 1500-character cap. |
-| `prompt_inject_max_chars` | Maximum size of the per-prompt memory block. | `800` | Integer; effective range `0–800` because the hook has a hard 800-character cap. |
+| `session_score_floor` | Minimum recall score for session-start injection. | `0.25` | Number; meaningful range `0.0–1.0`; not clamped by the loader. |
+| `session_inject_max_chars` | Maximum size of the session-start memory block. | `2000` | Integer; effective range `0–2500` because the hook has a hard 2500-character cap. |
+| `prompt_inject_max_chars` | Maximum size of the per-prompt memory block. | `2000` | Integer; effective range `0–2000` because the hook has a hard 2000-character cap. |
 | `prompt_min_chars` | Minimum non-whitespace prompt length before recall is attempted. | `20` | Integer; effective minimum is `0`. Slash-prefixed and shell-like prompts are still skipped. |
-| `recall_top_k` | Number of Mnemosyne candidates requested before local filtering and reranking. | `10` | Integer; effective minimum is `1`. Prompt injection then keeps at most its built-in top 3. |
+| `recall_top_k` | Number of Mnemosyne candidates requested before local filtering and reranking. | `10` | Integer; effective minimum is `1`. Prompt injection then keeps at most its built-in top 5. |
 | `rerank_url` | Optional TEI `/rerank` endpoint used for per-prompt candidates. | `""` | String; empty disables TEI. Prefer a loopback URL because recalled memory content is sent to this endpoint. |
 | `rerank_score_floor` | Minimum normalized TEI score for per-prompt injection. | `0.20` | Number; meaningful range `0.0–1.0`; used only after a successful TEI response. The default favors precision; use `/recall` for broad searches. |
 | `rerank_timeout_seconds` | HTTP timeout for the optional TEI request. | `1.0` | Finite positive number; also capped by the prompt hook's remaining wall-time budget. |
@@ -324,7 +324,7 @@ Common cases:
   `~/.codex/hooks.json`. Codex treats an unregistered or untrusted hook as
   inactive without a useful user-facing error.
 - If the read path is silent, remember that short, slash-prefixed, shell-like,
-  low-score, already-injected, and transcript-noise results are intentionally
+  low-score and transcript-noise results are intentionally
   filtered. A new bank may simply have no relevant Memory yet.
 - If extraction is silent while recall works, set the API key and check the
   configured turn gate. The extractor prefers an empty Fact list to task

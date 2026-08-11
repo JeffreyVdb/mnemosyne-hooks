@@ -268,34 +268,6 @@ class StateTests(unittest.TestCase):
             0,
         )
 
-    def test_claim_injected_ids_returns_only_newly_reserved_ids(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            first = state.claim_injected_ids(
-                "session",
-                ["a", "b", "a"],
-                directory,
-            )
-            second = state.claim_injected_ids(
-                "session",
-                ["a", "c"],
-                directory,
-            )
-            saved = state.load_state("session", directory)
-
-        self.assertEqual(first, {"a", "b"})
-        self.assertEqual(second, {"c"})
-        self.assertEqual(saved["injected_ids"], ["a", "b", "c"])
-
-    def test_claim_injected_ids_returns_empty_when_write_fails(self) -> None:
-        claimed = state.claim_injected_ids(
-            "session",
-            ["a"],
-            "/dev/null/not-a-directory",
-        )
-
-        self.assertEqual(claimed, set())
-
-
 class ProjectAndTranscriptTests(unittest.TestCase):
     def test_project_falls_back_to_cwd_basename(self) -> None:
         self.assertEqual(project.project_name(Path.cwd()), Path.cwd().name)
@@ -383,10 +355,6 @@ class FailureSafetyTests(unittest.TestCase):
         self.assertEqual(state.bump_turn("session", invalid_directory), 0)
         self.assertFalse(
             state.commit_checkpoint("session", 2, invalid_directory)
-        )
-        self.assertEqual(
-            state.add_injected_ids("session", ["id"], invalid_directory),
-            set(),
         )
         self.assertFalse(state.delete_state("session", invalid_directory))
         self.assertEqual(state.list_state_files(invalid_directory), [])

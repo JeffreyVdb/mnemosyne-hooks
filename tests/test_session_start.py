@@ -117,12 +117,12 @@ class SessionStartPayloadTests(unittest.TestCase):
                 {
                     "id": "below-floor",
                     "content": "This should not appear.",
-                    "score": 0.34,
+                    "score": 0.24,
                 },
                 {
                     "id": "at-floor",
                     "content": "Exactly at the Score Floor.",
-                    "score": 0.35,
+                    "score": 0.25,
                 },
             ],
             [
@@ -172,7 +172,7 @@ class SessionStartPayloadTests(unittest.TestCase):
                 codex_payload,
                 directory,
                 recalls,
-                config=_config(session_inject_max_chars=220),
+                config=_config(session_inject_max_chars=600),
             )
             saved = state.load_state("codex-session", directory)
 
@@ -191,12 +191,9 @@ class SessionStartPayloadTests(unittest.TestCase):
         self.assertNotIn("Same id, different content.", block)
         self.assertIn("Exactly at the Score Floor.", block)
         self.assertEqual(block.count("Prefer focused tests."), 1)
-        self.assertLessEqual(len(block), 220)
+        self.assertLessEqual(len(block), 600)
         self.assertTrue(block.endswith("</mnemosyne-memories>"))
         self.assertEqual(saved["transcript_path"], "")
-        self.assertIn("pref-1", saved["injected_ids"])
-        self.assertIn("at-floor", saved["injected_ids"])
-        self.assertNotIn("long", saved["injected_ids"])
 
     def test_rendered_content_cannot_close_or_open_the_memory_block(self) -> None:
         block = session_start.render_memories(
@@ -374,7 +371,7 @@ class SessionStartPayloadTests(unittest.TestCase):
             ["stronger", "distinct"],
         )
 
-    def test_1500_character_cap_is_hard_even_if_config_is_higher(self) -> None:
+    def test_2500_character_cap_is_hard_even_if_config_is_higher(self) -> None:
         payload = {
             "session_id": "cap-session",
             "transcript_path": None,
@@ -382,7 +379,7 @@ class SessionStartPayloadTests(unittest.TestCase):
             "hook_event_name": "SessionStart",
         }
         recalls = [
-            [{"id": "large", "content": "z" * 3000, "score": 1.0}],
+            [{"id": "large", "content": "z" * 4000, "score": 1.0}],
             [],
         ]
         with tempfile.TemporaryDirectory() as directory:
@@ -394,10 +391,10 @@ class SessionStartPayloadTests(unittest.TestCase):
             )
 
         block = json.loads(output)["hookSpecificOutput"]["additionalContext"]
-        self.assertEqual(len(block), 1500)
+        self.assertEqual(len(block), 2500)
         self.assertTrue(block.endswith("</mnemosyne-memories>"))
 
-    def test_truncation_tracks_only_rendered_ids_without_dangling_header(self) -> None:
+    def test_truncation_never_leaves_a_dangling_section_header(self) -> None:
         payload = {
             "session_id": "render-session",
             "transcript_path": None,
@@ -413,13 +410,12 @@ class SessionStartPayloadTests(unittest.TestCase):
                 payload,
                 directory,
                 recalls,
-                config=_config(session_inject_max_chars=140),
+                config=_config(session_inject_max_chars=400),
             )
-            saved = state.load_state("render-session", directory)
 
         block = json.loads(output)["hookSpecificOutput"]["additionalContext"]
-        self.assertNotIn("Project 'mnemosyne-hooks':", block)
-        self.assertEqual(saved["injected_ids"], ["shown"])
+        self.assertIn("User preferences:", block)
+        self.assertNotIn("Project '", block)
 
 
 class SweepTests(unittest.TestCase):

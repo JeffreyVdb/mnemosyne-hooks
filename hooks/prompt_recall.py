@@ -23,9 +23,9 @@ except ImportError:  # Direct execution after installation under scripts/.
 
 
 HOOK_BUDGET_SECONDS = 9.0
-PROMPT_HARD_MAX_CHARS = 800
+PROMPT_HARD_MAX_CHARS = 2000
 QUERY_MAX_CHARS = 400
-INJECT_TOP_K = 3
+INJECT_TOP_K = 5
 RELATIVE_RELEVANCE_FLOOR = 0.80
 _SHELL_PROMPT = re.compile(r"^\s*(?:\$|>)\s+\S")
 _LEADING_PROJECT_TAG = re.compile(
@@ -64,15 +64,15 @@ def _visible_to_project(memory: dict[str, Any], current_project: str) -> bool:
     return True
 
 
-def _render_memories_with_ids(
+def render_memories(
     memories: list[dict[str, Any]],
     max_chars: int,
-) -> tuple[str, list[str]]:
+) -> str:
     if not memories:
-        return "", []
+        return ""
 
     opening = "<mnemosyne-memories>\n"
-    heading = "Relevant memories:\n"
+    heading = f"{session_start.MEMORY_PREAMBLE}\n"
     closing = (
         "\nUse /recall for deeper memory search.\n"
         "</mnemosyne-memories>"
@@ -80,13 +80,12 @@ def _render_memories_with_ids(
     try:
         limit = max(0, int(max_chars))
     except (TypeError, ValueError):
-        return "", []
+        return ""
     available = limit - len(opening) - len(heading) - len(closing)
     if available < 3:
-        return "", []
+        return ""
 
     lines: list[str] = []
-    rendered_ids: list[str] = []
     for memory in memories:
         separator = 1 if lines else 0
         remaining = available - len("\n".join(lines)) - separator
@@ -100,15 +99,12 @@ def _render_memories_with_ids(
         if truncated:
             line = line[: remaining - 1].rstrip() + "…"
         lines.append(line)
-        memory_id = str(memory.get("id", ""))
-        if memory_id:
-            rendered_ids.append(memory_id)
         if truncated:
             break
 
     if not lines:
-        return "", []
-    return opening + heading + "\n".join(lines) + closing, rendered_ids
+        return ""
+    return opening + heading + "\n".join(lines) + closing
 
 
 def _additional_context(block: str) -> dict[str, Any]:
@@ -204,68 +200,20 @@ def main(
                     for memory in filtered
                     if session_start._relevance_score(memory) >= relative_floor
                 ]
-        # An id-less result cannot participate in inject-once tracking, so it
-        # is not an injectable Memory and must not consume a top-three/cap slot.
-        memories = [
-            memory
-            for memory in filtered
-            if str(memory.get("id", "")).strip()
-        ][:INJECT_TOP_K]
-        injected_ids = {
-            str(memory_id)
-            for memory_id in session_state.get("injected_ids", [])
-        }
-        memories = [
-            memory
-            for memory in memories
-            if str(memory.get("id", "")) not in injected_ids
-        ]
-        block, rendered_ids = _render_memories_with_ids(
-            memories,
+        block = render_memories(
+            filtered[:INJECT_TOP_K],
             min(PROMPT_HARD_MAX_CHARS, int(config["prompt_inject_max_chars"])),
         )
-        if not block:
-            return
-
-        claimed_ids = state.claim_injected_ids(
-            session_id,
-            rendered_ids,
-            state_dir,
-        )
-        if claimed_ids != set(rendered_ids):
-            # A concurrent hook can only remove ids from this render result.
-            # Filtering the original list preserves order, and an ordered
-            # subset under the same cap cannot require more space.
-            claimed_memories = [
-                memory
-                for memory in memories
-                if str(memory.get("id", "")) in claimed_ids
-            ]
-            block, _rendered_ids = _render_memories_with_ids(
-                claimed_memories,
-                min(
-                    PROMPT_HARD_MAX_CHARS,
-                    int(config["prompt_inject_max_chars"]),
-                ),
-            )
         if block:
-            try:
-                destination = output or sys.stdout
-                print(
-                    json.dumps(
-                        _additional_context(block),
-                        separators=(",", ":"),
-                    ),
-                    file=destination,
-                )
-                destination.flush()
-            except BaseException:
-                state.release_injected_ids(
-                    session_id,
-                    claimed_ids,
-                    state_dir,
-                )
-                raise
+            destination = output or sys.stdout
+            print(
+                json.dumps(
+                    _additional_context(block),
+                    separators=(",", ":"),
+                ),
+                file=destination,
+            )
+            destination.flush()
     finally:
         elapsed = max(0.0, time.monotonic() - started)
         debug_log(

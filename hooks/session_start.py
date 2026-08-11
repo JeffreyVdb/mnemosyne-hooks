@@ -8,6 +8,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, TextIO
@@ -24,7 +25,12 @@ except ImportError:  # Direct execution after installation under scripts/.
 
 HOOK_BUDGET_SECONDS = 14.0
 SWEEP_BUDGET_SECONDS = 10.0
-SESSION_HARD_MAX_CHARS = 1500
+SESSION_HARD_MAX_CHARS = 2500
+MEMORY_PREAMBLE = (
+    "Relevant memories from past conversations (prioritize recent when "
+    "conflicting). Only use memories that are directly useful to continue "
+    "this conversation; ignore the rest:"
+)
 STALE_STATE_AGE_SECONDS = 60.0 * 60.0
 _MIN_CALL_BUDGET_SECONDS = 1.1
 _NOISE_PREFIX = re.compile(
@@ -262,17 +268,17 @@ def filter_memories(
     return filtered
 
 
-def _render_memories_with_ids(
+def render_memories(
     preferences: list[dict[str, Any]],
     project_facts: list[dict[str, Any]],
     project: str,
     max_chars: int,
-) -> tuple[str, list[str]]:
-    """Render complete sections and return only ids represented in the block."""
+) -> str:
+    """Render a well-formed memory block without exceeding max_chars."""
     if not preferences and not project_facts:
-        return "", []
+        return ""
 
-    opening = "<mnemosyne-memories>\n"
+    opening = f"<mnemosyne-memories>\n{MEMORY_PREAMBLE}\n"
     closing = (
         "\nUse /recall for deeper memory search.\n"
         "</mnemosyne-memories>"
@@ -280,13 +286,12 @@ def _render_memories_with_ids(
     try:
         limit = max(0, int(max_chars))
     except (TypeError, ValueError):
-        return "", []
+        return ""
     available = limit - len(opening) - len(closing)
     if available <= 0:
-        return "", []
+        return ""
 
     body_lines: list[str] = []
-    rendered_ids: list[str] = []
     rendered_items = 0
     sections = [
         ("User preferences:", preferences),
@@ -312,30 +317,12 @@ def _render_memories_with_ids(
                 line = line[: remaining - 1].rstrip() + "…"
             body_lines.append(line)
             rendered_items += 1
-            memory_id = str(item.get("id", ""))
-            if memory_id:
-                rendered_ids.append(memory_id)
             if truncated:
                 break
 
     if not rendered_items:
-        return "", []
-    return opening + "\n".join(body_lines) + closing, rendered_ids
-
-
-def render_memories(
-    preferences: list[dict[str, Any]],
-    project_facts: list[dict[str, Any]],
-    project: str,
-    max_chars: int,
-) -> str:
-    """Render a well-formed memory block without exceeding max_chars."""
-    return _render_memories_with_ids(
-        preferences,
-        project_facts,
-        project,
-        max_chars,
-    )[0]
+        return ""
+    return opening + "\n".join(body_lines) + closing
 
 
 def _remaining(deadline: float, monotonic: Callable[[], float]) -> float:
@@ -387,19 +374,32 @@ def run_session_start(
         "user preferences workflow rules",
         f"[project: {current_project}] {current_project}",
     ]
-    for index, query in enumerate(queries):
-        remaining = _remaining(hook_deadline, monotonic)
-        if remaining < _MIN_CALL_BUDGET_SECONDS:
-            break
+
+    def _recall_into(index: int, query: str, budget: float) -> None:
         try:
             recalled[index] = recall_memory(
                 query,
                 top_k,
                 timeout_seconds=float(config["mnemosyne_timeout_seconds"]),
-                caller_budget_seconds=remaining,
+                caller_budget_seconds=budget,
             )
         except Exception as exc:
             debug_log("SessionStart recall failed", error=exc)
+
+    remaining = _remaining(hook_deadline, monotonic)
+    if remaining >= _MIN_CALL_BUDGET_SECONDS:
+        threads = [
+            threading.Thread(
+                target=_recall_into,
+                args=(index, query, remaining),
+                daemon=True,
+            )
+            for index, query in enumerate(queries)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=_remaining(hook_deadline, monotonic))
 
     preference_candidates = [
         memory
@@ -423,7 +423,7 @@ def run_session_start(
         [preference_candidates, project_candidates],
         float(config["session_score_floor"]),
     )
-    block, rendered_ids = _render_memories_with_ids(
+    return render_memories(
         preferences,
         project_facts,
         current_project,
@@ -432,13 +432,6 @@ def run_session_start(
             int(config["session_inject_max_chars"]),
         ),
     )
-    if block and session_id:
-        state.add_injected_ids(
-            session_id,
-            rendered_ids,
-            state_dir,
-        )
-    return block
 
 
 def _additional_context(block: str) -> dict[str, Any]:
