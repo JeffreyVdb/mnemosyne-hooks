@@ -273,6 +273,44 @@ class ProjectAndTranscriptTests(unittest.TestCase):
         self.assertEqual(project.project_name(Path.cwd()), Path.cwd().name)
         self.assertFalse(hasattr(project, "detect_project"))
 
+    def test_linked_worktree_reports_the_repository_it_came_from(self) -> None:
+        def git(*arguments: str, cwd: Path) -> None:
+            subprocess.run(
+                ["git", *arguments],
+                check=True,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"},
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            repository = root / "cloud-infrastructure"
+            (repository / "iam").mkdir(parents=True)
+            (repository / "iam" / "roles.tf").write_text("", encoding="utf-8")
+            git("init", "-b", "main", cwd=repository)
+            git("-c", "user.email=t@t", "-c", "user.name=t", "commit",
+                "--allow-empty", "-m", "init", cwd=repository)
+
+            worktree = root / "worktrees" / "feat-21-s3a-worker-box"
+            git("worktree", "add", "-b", "feat-21", str(worktree), cwd=repository)
+
+            self.assertEqual(
+                project.project_name(worktree),
+                "cloud-infrastructure",
+            )
+            # git prints a relative --git-common-dir from subdirectories.
+            self.assertEqual(
+                project.project_name(repository / "iam"),
+                "cloud-infrastructure",
+            )
+            self.assertEqual(
+                project.project_name(repository),
+                "cloud-infrastructure",
+            )
+
     def test_delta_strips_injections_and_keeps_tool_activity(self) -> None:
         records = [
             {
