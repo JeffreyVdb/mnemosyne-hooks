@@ -187,6 +187,7 @@ scale, but the loader does not clamp them.
 | `llm_api_key` | Preferred generic credential for automatic Fact extraction. | `""` | Empty string or API-key string. Prefer `llm_env_file` over shared JSON. |
 | `llm_env_file` | Optional shared Mnemosyne environment file. | `""` | Path string; `~` is expanded. Only the documented `MNEMOSYNE_LLM_*` values are read. |
 | `llm_max_tokens` | Maximum output tokens for automatic Fact extraction. | `512` | Integer; effective range `1–2048`. The env-file form is `MNEMOSYNE_LLM_MAX_TOKENS`. |
+| `llm_disable_reasoning` | Sends OpenRouter's `reasoning: {"enabled": false}` with the extraction call. Needed for reasoning models that otherwise spend the whole token budget thinking and return no content. | `false` | Boolean. Only sent to `openrouter.ai` endpoints, and only for models that allow disabling reasoning — those that do not reject the request with HTTP 400. |
 | `openrouter_api_key` | Legacy OpenRouter credential, used only when `llm_api_key` is empty. | `""` | Empty string or OpenRouter API-key string. |
 | `extract_every_n_turns` | Number of completed turns between Stop-hook extraction attempts. | `10` | Integer; effective minimum is `1`. |
 | `prompt_score_floor` | Minimum recall score for gated per-prompt injection when TEI is disabled or unavailable. | `0.50` | Number; meaningful range `0.0–1.0`; not clamped by the loader. |

@@ -765,6 +765,48 @@ class StopExtractTests(unittest.TestCase):
         self.assertEqual(facts_schema["maxItems"], 5)
         self.assertIs(facts_schema["items"]["additionalProperties"], False)
 
+    def test_reasoning_is_disabled_only_when_opted_in_on_openrouter(self) -> None:
+        """Some reasoning models burn the whole budget; others 400 on the switch."""
+        bodies: list[dict[str, object]] = []
+
+        def capture(
+            body: bytes,
+            _api_key: str,
+            _timeout_seconds: float,
+            _url: str,
+        ) -> str:
+            bodies.append(json.loads(body))
+            return _openrouter_response([])
+
+        variants = (
+            ("https://openrouter.ai/api/v1", True),
+            ("https://openrouter.ai/api/v1", False),
+            ("https://litellm.example/v1", True),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            transcript_path = Path(directory) / "reasoning.jsonl"
+            _write_transcript(transcript_path, "A possible durable decision.")
+            for index, (base_url, disabled) in enumerate(variants):
+                with mock.patch.object(
+                    extract,
+                    "_perform_openrouter_request",
+                    side_effect=capture,
+                ):
+                    self._invoke(
+                        _payload(transcript_path, f"reasoning-session-{index}"),
+                        directory,
+                        config=_config(
+                            extract_every_n_turns=1,
+                            llm_base_url=base_url,
+                            llm_disable_reasoning=disabled,
+                        ),
+                    )
+
+        self.assertEqual(bodies[0]["reasoning"], {"enabled": False})
+        self.assertNotIn("reasoning", bodies[1])
+        self.assertNotIn("reasoning", bodies[2])
+        self.assertIs(common.DEFAULT_CONFIG["llm_disable_reasoning"], False)
+
     def test_server_validation_keeps_only_valid_facts_from_a_mixed_reply(
         self,
     ) -> None:

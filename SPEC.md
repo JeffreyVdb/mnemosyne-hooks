@@ -146,7 +146,12 @@ Use /recall for deeper memory search.
    `llm_model`, key `llm_api_key`; `llm_env_file` can share Mnemosyne's
    `MNEMOSYNE_LLM_*` settings). Legacy OpenRouter settings remain a fallback.
    The prompt asks for **0–5 Facts**
-   as strict JSON, with `max_tokens: 512` by default and a hard 2048 cap:
+   as strict JSON, with `max_tokens: 512` by default and a hard 2048 cap. A reasoning model can
+   spend that entire budget thinking and return `content: null` with `finish_reason: length`;
+   `llm_disable_reasoning` (default false, OpenRouter endpoints only) sends
+   `reasoning: {"enabled": false}` to prevent that. It stays opt-in because other routes reject the
+   switch outright — `google/gemini-3.5-flash-lite` answers HTTP 400 "Reasoning is mandatory for
+   this endpoint and cannot be disabled":
 
 ```json
 {"facts": [{"content": "...", "kind": "preference|decision|fact|lesson",
@@ -276,6 +281,7 @@ Idempotent in both directions; running install twice upgrades in place.
   "llm_api_key": "",
   "llm_env_file": "",
   "llm_max_tokens": 512,
+  "llm_disable_reasoning": false,
   "openrouter_api_key": "",
   "extract_every_n_turns": 10,
   "prompt_score_floor": 0.50,
