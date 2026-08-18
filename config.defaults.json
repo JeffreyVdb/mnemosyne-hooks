@@ -16,6 +16,7 @@
   "rerank_score_floor": 0.2,
   "rerank_timeout_seconds": 1.0,
   "dedup_score": 0.5,
+  "supersede": true,
   "mnemosyne_timeout_seconds": 8.0,
   "debug": false
 }

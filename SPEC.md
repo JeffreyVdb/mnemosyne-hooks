@@ -38,7 +38,7 @@ Vocabulary: see [CONTEXT.md](./CONTEXT.md). Terms below (Fact, Extraction, Turn 
 │       ├── rerank.py        # optional local TEI /rerank client
 │       ├── transcript.py    # JSONL parsing, Transcript Delta, injected-block stripping
 │       ├── state.py         # Checkpoints, turn counters (atomic writes + flock)
-│       ├── extract.py       # OpenAI-compatible LLM call, fact validation, dedup
+│       ├── extract.py       # OpenAI-compatible LLM call, fact validation, dedup, supersession
 │       └── project.py       # Project detection (git root name, cwd fallback)
 ├── config.json              # user-editable settings
 └── state/
@@ -134,7 +134,15 @@ Use /recall for deeper memory search.
 2. Compute Transcript Delta from the Checkpoint (message index into the JSONL transcript).
    Compaction detection: transcript shorter than Checkpoint → treat as fresh from index 0 (hindsight's trick).
 3. Serialize the Delta compactly (role + text, tool results truncated, injected blocks stripped).
-4. One OpenAI-compatible chat call (endpoint `llm_base_url`, model
+4. Supersession candidates (skipped when `supersede` is false or the Delta is empty): the same two
+   recalls Session Injection runs — `"user preferences workflow rules"` and
+   `"[project: <name>] <name>"` — in parallel threads, filtered the same way (global `preference`
+   results / exact Project Tag; transcript and reasoning noise dropped). At most 15 survive, project
+   Facts first, as `(id, content)`. Failure is non-fatal: no candidates means plain extraction. The
+   window deliberately equals what Session Injection surfaces, so supersession cleans up exactly the
+   Memories that pollute injections; a contradicted Memory outside the top 15 is simply not citable
+   (today's status quo, not a regression).
+5. One OpenAI-compatible chat call (endpoint `llm_base_url`, model
    `llm_model`, key `llm_api_key`; `llm_env_file` can share Mnemosyne's
    `MNEMOSYNE_LLM_*` settings). Legacy OpenRouter settings remain a fallback.
    The prompt asks for **0–5 Facts**
@@ -142,9 +150,15 @@ Use /recall for deeper memory search.
 
 ```json
 {"facts": [{"content": "...", "kind": "preference|decision|fact|lesson",
-            "scope": "global|project", "importance": 0.0}]}
+            "scope": "global|project", "importance": 0.0, "supersedes": ["<id>"]}]}
 ```
 
+   Candidates are appended to the user message as an `Existing memories:` block, one
+   `<id>: <content>` line each, tag-neutralized like every other recalled string. The extractor is
+   told to cite an id in `supersedes` only when the new Fact contradicts, reverses, or updates that
+   memory — never for merely related ones, empty when uncertain. Strict mode requires every property,
+   so `supersedes` is required and `[]` means "supersedes nothing"; the local parser also accepts a
+   Fact with the key missing (non-strict fallback models) and defaults it to `[]`.
    Instructions to the extractor: durable only — preferences, decisions with reasons, discovered
    constraints, outcomes. No task narration, no code, no restating the prompt. Empty list is a good
    answer. `strict: true` is requested from the route but is not trusted: the hook validates the
@@ -152,14 +166,29 @@ Use /recall for deeper memory search.
    structure and safety, not semantic keyword guesses: schema-valid Facts are never discarded merely
    because they mention tests, refactors, renames, files, or call sites. Durable-vs-narration
    selection belongs to the extraction prompt.
-5. For each Fact: dedup check — `mnemosyne recall "<content>" 1 --json`; skip if top score ≥ 0.50.
+6. Id validation: a `supersedes` id is honored only when it exact-matches an id from the candidate
+   set shown to the model this run. Unknown or malformed ids are dropped (logged) and the Fact is
+   kept. This is the safety boundary — the hook can only ever delete what it itself put in front of
+   the model. Worst case per run: 5 Facts × 5 ids, restricted to the 15-candidate window.
+7. For each Fact: dedup check — `mnemosyne recall "<content>" 1 --json`; skip if top score ≥ 0.50
+   **and** the top hit's id is not in the Fact's validated `supersedes`. That exception is
+   load-bearing: a replacement Fact is by construction similar to the Fact it replaces, so the plain
+   gate would eat it.
    This threshold is calibrated to the real CLI's score scale: exact just-stored content was measured
    at 0.5871, tagged/untagged variants at 0.6196/0.6258, and a unique tagged/untagged live-test
    variant at 0.51856 (the previous 0.95 was unreachable).
    Store: `mnemosyne store "<[project: name] >content" <kind> <importance>` (Project Tag only when
    scope=project; global Facts stored with scope global via `MNEMOSYNE_DEFAULT_SCOPE=global` env for
    that call, since the store CLI takes source+importance positionally).
-6. Commit the Checkpoint **only after** all stores succeed. A transient failure re-extracts the same
+8. Supersession deletes run **after** the Fact's own successful store, best effort:
+   `mnemosyne delete <id>` per validated id. A dedup-skipped or unstored Fact never executes its
+   deletes — deletion is never based on content that was not persisted. A delete failure or a budget
+   shortfall is logged and never blocks the Checkpoint; the old Memory surviving is today's status
+   quo. Store-before-delete is deliberate: a crash in between leaves a temporary near-duplicate,
+   which injection-side near-dup suppression tolerates and a later supersession still cleans up,
+   whereas the reverse order can lose data. Plain delete, no history: mnemosyne's schema carries
+   `superseded_by`/`valid_until` but no CLI verb sets them (sleep consolidation owns them).
+9. Commit the Checkpoint **only after** all stores succeed. A transient failure re-extracts the same
    Delta after another complete Turn Gate interval (at-least-once; dedup makes that safe). Resetting
    the failed-attempt counter provides billing backoff instead of calling the LLM on every Stop.
 
@@ -259,6 +288,7 @@ Idempotent in both directions; running install twice upgrades in place.
   "rerank_score_floor": 0.20,
   "rerank_timeout_seconds": 1.0,
   "dedup_score": 0.50,
+  "supersede": true,
   "mnemosyne_timeout_seconds": 8.0,
   "debug": false
 }
@@ -322,3 +352,4 @@ mnemosyne-hooks/
 | 5 | remember/recall/forget skills, no MCP | 37 MCP tools → 3 commands covering 99% of use. |
 | 6 | Python3 stdlib hooks, bash installer | Same conclusion hindsight and pmb reached independently. |
 | 7 | Marker strip-then-add config merge | pmb's approach: idempotent, upgrade-in-place, never clobbers foreign hooks (hindsight's shallow merge would). |
+| 8 | Write-time supersession, plain delete | Stale Facts crowd the injection budgets and the reranker cannot help (an outdated decision *is* relevant). Lifecycle on the write path costs zero extra LLM calls and zero read-path latency. The model may only cite ids from the ≤15 candidates shown that run, so one misfiring run can delete at most that window — the same set Session Injection already surfaces. Kill switch: `"supersede": false`. |

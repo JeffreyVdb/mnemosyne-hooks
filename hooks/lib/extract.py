@@ -28,6 +28,13 @@ _MIN_CALL_BUDGET_SECONDS = 1.1
 _MAX_RESPONSE_BYTES = 32 * 1024
 _MISSING_KEY_MARKER = ".llm-key-missing.logged"
 _MEMORY_TAG = re.compile(r"</?mnemosyne-memories\b", re.IGNORECASE)
+_NOISE_PREFIX = re.compile(
+    r"^\s*(?:\[project:[^\]]+\]\s*)?"
+    r"(?:\[(?:user|assistant)\]|<(?:think|analysis|reflection)>|\[memoria\b)",
+    re.IGNORECASE,
+)
+_MAX_CANDIDATES = 15
+_MAX_SUPERSEDES_PER_FACT = 5
 _SECRET_ASSIGNMENT = re.compile(
     r"(?i)\b(?:api[_ -]?key|access[_ -]?token|auth[_ -]?token|password|secret)"
     r"\s*[:=]\s*[^\s,;]+"
@@ -56,6 +63,7 @@ FACT_SCHEMA: dict[str, Any] = {
                     "kind",
                     "scope",
                     "importance",
+                    "supersedes",
                 ],
                 "properties": {
                     "content": {
@@ -76,6 +84,11 @@ FACT_SCHEMA: dict[str, Any] = {
                         "minimum": 0.0,
                         "maximum": 1.0,
                     },
+                    "supersedes": {
+                        "type": "array",
+                        "maxItems": 5,
+                        "items": {"type": "string"},
+                    },
                 },
             },
         }
@@ -95,6 +108,10 @@ working style and always use global scope. Project Decisions, Constraints,
 Lessons, and Outcomes use project scope. Combine a Decision and its reason.
 Do not restate the prompt and never output secrets. When uncertain, omit.
 An empty list is the correct answer when there is no durable information.
+Existing memories may be listed with their ids. When a new Fact contradicts,
+reverses, or updates one of them, list that id in the Fact's supersedes array.
+Never supersede a memory that is merely related to a new Fact, and leave
+supersedes empty when uncertain or when no memories are listed.
 Return only JSON matching the supplied strict schema."""
 
 
@@ -125,10 +142,22 @@ def _redact_secrets(value: str, api_key: str) -> str:
         return ""
 
 
+def _candidate_block(candidates: list[tuple[str, str]]) -> str:
+    """Render the supersession candidates, tag-neutralized, one id per line."""
+    if not candidates:
+        return ""
+    lines = "\n".join(
+        f"{memory_id}: {_neutralize_memory_tags(content)}"
+        for memory_id, content in candidates
+    )
+    return f"Existing memories:\n{lines}\n\n"
+
+
 def _request_body(
     model: str,
     serialized_delta: str,
     max_tokens: int = 512,
+    candidates: list[tuple[str, str]] | None = None,
 ) -> bytes:
     document = {
         "model": model,
@@ -139,6 +168,7 @@ def _request_body(
             {
                 "role": "user",
                 "content": (
+                    f"{_candidate_block(candidates or [])}"
                     "Transcript Delta:\n"
                     f"{serialized_delta}\n\n"
                     'Return {"facts": [...]} or {"facts": []}.'
@@ -299,6 +329,35 @@ def _perform_openrouter_request_in_process(
                 process.join(timeout=0.2)
 
 
+def _parsed_supersedes(value: Any) -> list[str]:
+    """Read a Fact's supersedes list leniently; a missing key means nothing."""
+    if not isinstance(value, list):
+        if value is not None:
+            debug_log("Fact supersedes was not a list; ignored")
+        return []
+    ids: list[str] = []
+    for item in value[:_MAX_SUPERSEDES_PER_FACT]:
+        if isinstance(item, str) and item.strip():
+            ids.append(item.strip())
+        else:
+            debug_log("Fact supersedes contained a non-id entry; dropped")
+    return ids
+
+
+def _validated_supersedes(
+    ids: list[str],
+    candidate_ids: set[str],
+) -> list[str]:
+    """Honor only ids this run put in front of the model."""
+    validated: list[str] = []
+    for memory_id in ids:
+        if memory_id in candidate_ids and memory_id not in validated:
+            validated.append(memory_id)
+        elif memory_id not in candidate_ids:
+            debug_log("Fact superseded an id outside the candidate set; dropped")
+    return validated
+
+
 def _parse_fact_document(content: Any, api_key: str) -> list[dict[str, Any]] | None:
     try:
         if not isinstance(content, str):
@@ -312,9 +371,10 @@ def _parse_fact_document(content: Any, api_key: str) -> list[dict[str, Any]] | N
 
         facts: list[dict[str, Any]] = []
         required = {"content", "kind", "scope", "importance"}
+        accepted_keys = (required, required | {"supersedes"})
         schema_invalid = False
         for raw in raw_facts:
-            if not isinstance(raw, dict) or set(raw) != required:
+            if not isinstance(raw, dict) or set(raw) not in accepted_keys:
                 schema_invalid = True
                 continue
             content_value = raw["content"]
@@ -346,6 +406,7 @@ def _parse_fact_document(content: Any, api_key: str) -> list[dict[str, Any]] | N
                     "kind": kind,
                     "scope": scope,
                     "importance": float(importance),
+                    "supersedes": _parsed_supersedes(raw.get("supersedes")),
                 }
             )
         if schema_invalid and not facts:
@@ -375,6 +436,7 @@ def _call_openrouter(
     serialized_delta: str,
     config: dict[str, Any],
     caller_budget_seconds: float,
+    candidates: list[tuple[str, str]] | None = None,
 ) -> list[dict[str, Any]] | None:
     try:
         available = float(caller_budget_seconds) - _CALL_HEADROOM_SECONDS
@@ -382,10 +444,12 @@ def _call_openrouter(
             return None
         timeout = min(OPENROUTER_MAX_TIMEOUT_SECONDS, available)
         api_key = _api_key(config)
+        shown = candidates or []
         body = _request_body(
             str(config.get("llm_model", "google/gemini-3.5-flash-lite")),
             _redact_secrets(serialized_delta, api_key),
             int(config.get("llm_max_tokens", 512)),
+            shown,
         )
         raw_response = _perform_openrouter_request(
             body,
@@ -402,7 +466,16 @@ def _call_openrouter(
         choice = choices[0]
         message = choice.get("message") if isinstance(choice, dict) else None
         content = message.get("content") if isinstance(message, dict) else None
-        return _parse_fact_document(content, api_key)
+        facts = _parse_fact_document(content, api_key)
+        if facts is None:
+            return None
+        candidate_ids = {memory_id for memory_id, _content in shown}
+        for fact in facts:
+            fact["supersedes"] = _validated_supersedes(
+                fact["supersedes"],
+                candidate_ids,
+            )
+        return facts
     except Exception as exc:
         debug_log("LLM response validation failed", error=exc)
         return None
@@ -445,6 +518,91 @@ def _log_missing_key_once(
                 pass
 
 
+def _candidate_content(memory: dict[str, Any]) -> str:
+    content = memory.get("content")
+    if not isinstance(content, str):
+        return ""
+    cleaned = _neutralize_memory_tags(" ".join(content.split()))
+    return "" if _NOISE_PREFIX.match(cleaned) else cleaned
+
+
+def _is_global_preference(memory: dict[str, Any]) -> bool:
+    source = str(memory.get("source", "") or "").casefold()
+    scope = str(memory.get("scope", "") or "").casefold()
+    return source in {"", "preference"} and scope in {"", "global"}
+
+
+def supersession_candidates(
+    project: str,
+    config: dict[str, Any],
+    caller_budget_seconds: float,
+) -> list[tuple[str, str]]:
+    """Recall the Memories a new Fact could supersede; never raise.
+
+    Mirrors Session Injection's two recalls and their filters so the window
+    equals what injection actually shows. Any failure yields no candidates,
+    which degrades to plain extraction.
+    """
+    try:
+        remaining = float(caller_budget_seconds)
+        if not math.isfinite(remaining) or remaining < _MIN_CALL_BUDGET_SECONDS:
+            return []
+        top_k = max(1, int(config.get("recall_top_k", 10)))
+        timeout = float(config.get("mnemosyne_timeout_seconds", 8.0))
+        recalled: list[list[dict[str, Any]]] = [[], []]
+        queries = [
+            "user preferences workflow rules",
+            f"[project: {project}] {project}",
+        ]
+
+        def _recall_into(index: int, query: str) -> None:
+            try:
+                recalled[index] = mnemo.recall(
+                    query,
+                    top_k,
+                    timeout_seconds=timeout,
+                    caller_budget_seconds=remaining,
+                )
+            except Exception as exc:
+                debug_log("Supersession candidate recall failed", error=exc)
+
+        threads = [
+            threading.Thread(
+                target=_recall_into,
+                args=(index, query),
+                daemon=True,
+            )
+            for index, query in enumerate(queries)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=remaining)
+
+        project_tag = f"[project: {project}]".casefold()
+        ordered = [
+            memory
+            for memory in recalled[1]
+            if _candidate_content(memory).casefold().startswith(project_tag)
+        ] + [memory for memory in recalled[0] if _is_global_preference(memory)]
+
+        candidates: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for memory in ordered:
+            memory_id = str(memory.get("id", "") or "")
+            content = _candidate_content(memory)
+            if not memory_id or not content or memory_id in seen:
+                continue
+            seen.add(memory_id)
+            candidates.append((memory_id, content))
+            if len(candidates) >= _MAX_CANDIDATES:
+                break
+        return candidates
+    except Exception as exc:
+        debug_log("Supersession candidate recall failed", error=exc)
+        return []
+
+
 def _top_score(memories: list[dict[str, Any]]) -> float:
     scores: list[float] = []
     for memory in memories:
@@ -455,6 +613,46 @@ def _top_score(memories: list[dict[str, Any]]) -> float:
         except (AttributeError, TypeError, ValueError):
             continue
     return max(scores, default=0.0)
+
+
+def _top_hit(memories: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the highest-scoring recall hit, or None when there is none."""
+    best: dict[str, Any] | None = None
+    best_score = -math.inf
+    for memory in memories:
+        if not isinstance(memory, dict):
+            continue
+        try:
+            score = float(memory.get("score", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(score) and score > best_score:
+            best, best_score = memory, score
+    return best
+
+
+def _delete_superseded(
+    memory_ids: list[str],
+    timeout_seconds: float,
+    deadline: float,
+) -> None:
+    """Delete superseded Memories best-effort; never block the Checkpoint."""
+    for memory_id in memory_ids:
+        remaining = deadline - time.monotonic()
+        if remaining < _MIN_CALL_BUDGET_SECONDS:
+            debug_log("Superseded memory left in place: out of budget")
+            return
+        try:
+            deleted = mnemo.delete(
+                memory_id,
+                timeout_seconds=timeout_seconds,
+                caller_budget_seconds=remaining,
+            )
+        except Exception as exc:
+            debug_log("Superseded memory delete failed", error=exc)
+            continue
+        if not deleted:
+            debug_log("Superseded memory delete failed")
 
 
 def extract_session_state(
@@ -527,9 +725,18 @@ def extract_session_state(
             _log_missing_key_once(config, state_dir)
             return False
 
+        mnemo_timeout = float(config.get("mnemosyne_timeout_seconds", 8.0))
+
         if serialized:
+            candidates: list[tuple[str, str]] = []
+            if config.get("supersede", True):
+                candidates = supersession_candidates(
+                    current_project,
+                    config,
+                    deadline - time.monotonic(),
+                )
             remaining = deadline - time.monotonic()
-            facts = _call_openrouter(serialized, config, remaining)
+            facts = _call_openrouter(serialized, config, remaining, candidates)
             if facts is None:
                 return False
         else:
@@ -539,7 +746,6 @@ def extract_session_state(
             1.0,
             max(0.0, float(config.get("dedup_score", 0.50))),
         )
-        mnemo_timeout = float(config.get("mnemosyne_timeout_seconds", 8.0))
 
         for fact in facts:
             remaining = deadline - time.monotonic()
@@ -555,7 +761,11 @@ def extract_session_state(
             except Exception as exc:
                 debug_log("Fact dedup recall failed", error=exc)
                 return False
-            if _top_score(recalled) >= dedup_score:
+            superseded = fact.get("supersedes") or []
+            top = _top_hit(recalled)
+            if _top_score(recalled) >= dedup_score and (
+                top is None or str(top.get("id", "")) not in superseded
+            ):
                 continue
 
             content = fact["content"]
@@ -581,6 +791,8 @@ def extract_session_state(
                 return False
             if not stored_id:
                 return False
+
+            _delete_superseded(superseded, mnemo_timeout, deadline)
 
         committed = state.commit_claimed_checkpoint(
             session_id,
