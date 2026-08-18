@@ -19,6 +19,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "llm_api_key": "",
     "llm_env_file": "",
     "llm_max_tokens": 512,
+    "llm_disable_reasoning": False,
     "openrouter_api_key": "",
     "extract_every_n_turns": 10,
     "prompt_score_floor": 0.50,

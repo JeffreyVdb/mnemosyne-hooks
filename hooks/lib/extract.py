@@ -158,8 +158,9 @@ def _request_body(
     serialized_delta: str,
     max_tokens: int = 512,
     candidates: list[tuple[str, str]] | None = None,
+    disable_reasoning: bool = False,
 ) -> bytes:
-    document = {
+    document: dict[str, Any] = {
         "model": model,
         "temperature": 0,
         "max_tokens": max(1, min(int(max_tokens), LLM_MAX_TOKENS_HARD_CAP)),
@@ -184,6 +185,13 @@ def _request_body(
             },
         },
     }
+    if disable_reasoning:
+        # Opt-in: some reasoning models spend the whole token budget thinking and
+        # return content: null with finish_reason "length". Others reject the
+        # switch with a 400 ("Reasoning is mandatory for this endpoint"), so this
+        # stays off by default. OpenRouter defines the field; other endpoints
+        # never see it.
+        document["reasoning"] = {"enabled": False}
     return json.dumps(
         document,
         ensure_ascii=False,
@@ -445,17 +453,19 @@ def _call_openrouter(
         timeout = min(OPENROUTER_MAX_TIMEOUT_SECONDS, available)
         api_key = _api_key(config)
         shown = candidates or []
+        url = _chat_completions_url(config)
         body = _request_body(
             str(config.get("llm_model", "google/gemini-3.5-flash-lite")),
             _redact_secrets(serialized_delta, api_key),
             int(config.get("llm_max_tokens", 512)),
             shown,
+            bool(config.get("llm_disable_reasoning", False)) and "openrouter.ai" in url,
         )
         raw_response = _perform_openrouter_request(
             body,
             api_key,
             timeout,
-            _chat_completions_url(config),
+            url,
         )
         if raw_response is None:
             return None
