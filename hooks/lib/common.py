@@ -31,6 +31,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "rerank_score_floor": 0.20,
     "rerank_timeout_seconds": 1.0,
     "dedup_score": 0.50,
+    "supersede": True,
     "mnemosyne_timeout_seconds": 8.0,
     "debug": False,
 }

@@ -13,7 +13,11 @@ or unavailable, the hook falls back to Mnemosyne's lexical relevance score and
 an 80%-of-best cutoff. The write path is deliberately conservative: a Stop hook sends
 transcript deltas to a configured OpenAI-compatible chat endpoint every configured number of turns and stores
 only 0–5 locally validated, durable Facts. It does not store verbatim
-conversation dumps. Claude Code also gets a SessionEnd flush; Codex does not,
+conversation dumps. That same call is shown the memories session start would
+inject, with their ids, so a Fact that reverses an earlier decision can retire
+it: the replacement is stored first, then the cited memories are deleted, and
+only ids shown in that run can ever be deleted. Set `"supersede": false` to
+turn that off. Claude Code also gets a SessionEnd flush; Codex does not,
 because its SessionEnd budget is too small for an LLM call. The next session's
 stale-state sweep can recover that remaining delta.
 
@@ -195,6 +199,7 @@ scale, but the loader does not clamp them.
 | `rerank_score_floor` | Minimum normalized TEI score for per-prompt injection. | `0.20` | Number; meaningful range `0.0–1.0`; used only after a successful TEI response. The default favors precision; use `/recall` for broad searches. |
 | `rerank_timeout_seconds` | HTTP timeout for the optional TEI request. | `1.0` | Finite positive number; also capped by the prompt hook's remaining wall-time budget. |
 | `dedup_score` | Recall score at or above which a newly extracted Fact is treated as already stored. | `0.50` | Number; extraction clamps the effective value to `0.0–1.0`. |
+| `supersede` | Lets extraction retire Memories a new Fact contradicts: the extraction call is shown the same memories session start would inject (at most 15, with ids), and any id the model cites is deleted after the replacement Fact is stored. Only ids shown in that run can ever be deleted. | `true` | Boolean. Set to `false` to disable candidate recall and all deletes. |
 | `mnemosyne_timeout_seconds` | Timeout for each Mnemosyne CLI call. | `8.0` | Finite number greater than `0`; effective calls are clamped to at least `0.1` seconds and below the caller budget with one second of headroom. |
 | `debug` | Enables diagnostic logging. | `false` | Boolean (`true`/`false`; environment forms also accept `1/0`, `yes/no`, and `on/off`). |
 

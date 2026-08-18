@@ -264,6 +264,7 @@ class SessionEndTests(unittest.TestCase):
             serialized: str,
             _config_value: dict[str, object],
             remaining: float,
+            _candidates: list[tuple[str, str]] | None = None,
         ) -> list[dict[str, object]]:
             captured.append((serialized, remaining))
             return []
