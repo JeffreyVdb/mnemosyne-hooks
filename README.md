@@ -28,6 +28,18 @@ stale-state sweep can recover that remaining delta.
 
 A memory failure always exits successfully so it cannot break an agent session.
 
+## Tests
+
+```sh
+uv run --with pytest python -m pytest tests/ -q
+```
+
+`tests/test_e2e_injection.py` runs the hooks against a throwaway Mnemosyne bank
+(`MNEMOSYNE_DATA_DIR` + `MNEMOSYNE_BANK`), never the user's own. Its extraction
+half spends real tokens and only runs with `MNEMOSYNE_HOOKS_E2E=1` and a
+configured endpoint; set `MNEMOSYNE_HOOKS_RERANK_URL` to also cover TEI
+ordering of Preferences.
+
 ## Install
 
 Prerequisites:

@@ -96,7 +96,14 @@ def _mnemosyne_available() -> bool:
 
 
 def _llm_env() -> dict[str, str]:
-    """Live LLM settings from the environment, or {} when none are configured."""
+    """Live LLM settings, or {} when none are configured or billing is opt-out.
+
+    The extraction half spends real tokens on every run, so it stays behind an
+    explicit switch: `MNEMOSYNE_HOOKS_E2E=1`. The rest of this module only
+    shells out to the local CLI and always runs.
+    """
+    if os.environ.get("MNEMOSYNE_HOOKS_E2E", "").strip() not in {"1", "true", "yes"}:
+        return {}
     env_file = Path.home() / ".config" / "mnemosyne" / "llm.env"
     if env_file.is_file():
         return {"MNEMOSYNE_HOOKS_LLM_ENV_FILE": str(env_file)}
@@ -238,7 +245,7 @@ class LiveInjectionTests(unittest.TestCase):
     def test_extraction_keeps_working_style_and_drops_subject_matter(self) -> None:
         settings = _llm_env()
         if not settings:
-            self.skipTest("no live LLM endpoint configured for this run")
+            self.skipTest("set MNEMOSYNE_HOOKS_E2E=1 with an LLM endpoint to run")
 
         transcript_path = self.root / "research.jsonl"
         transcript_path.write_text(
