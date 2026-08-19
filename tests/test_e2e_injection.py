@@ -242,7 +242,7 @@ class LiveInjectionTests(unittest.TestCase):
         self.assertTrue(preferences)
         self.assertIn("tavily", preferences[0])
 
-    def test_extraction_keeps_working_style_and_drops_subject_matter(self) -> None:
+    def test_extraction_files_subject_matter_as_reference(self) -> None:
         settings = _llm_env()
         if not settings:
             self.skipTest("set MNEMOSYNE_HOOKS_E2E=1 with an LLM endpoint to run")
@@ -255,21 +255,21 @@ class LiveInjectionTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        forbidden = ("gent", "ghent", "public beta", "9a949fb", "recruiter", "gitlab")
+        subject_matter = ("gent", "ghent", "public beta", "9a949fb", "recruiter")
         kept: list[dict[str, object]] = []
         stored: list[dict[str, object]] = []
         # One sampled call can drop a Fact; the invariant under test is that
-        # subject matter is never kept, on every attempt.
+        # subject matter is only ever filed as `reference`, on every attempt.
         for attempt in range(3):
             self._extract_once(f"e2e-extract-{attempt}", transcript_path, settings)
             stored = self._new_memories()
             for memory in stored:
                 content = str(memory["content"]).casefold()
-                for term in forbidden:
-                    self.assertNotIn(
-                        term,
-                        content,
-                        f"subject matter was stored as a Fact: {memory['content']}",
+                if any(term in content for term in subject_matter):
+                    self.assertEqual(
+                        str(memory.get("source", "")),
+                        "reference",
+                        f"subject matter injected at session start: {memory['content']}",
                     )
             kept = [
                 memory

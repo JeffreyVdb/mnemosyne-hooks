@@ -10,8 +10,9 @@ At session start the read path **enumerates** the user's global preferences —
 cannot reliably retrieve a diverse preference set out of a large bank — orders
 them by project relevance (TEI, when configured), importance, and recency, and
 injects at most 8. It recalls facts for the current project alongside them and
-injects at most 4, which bounds episodic material the extractor mislabelled as
-durable. It then makes a second, gated recall attempt for sufficiently
+injects at most 4, skipping `reference` memories — researched subject matter is
+stored on purpose so a later prompt about that subject recalls it, but it is
+not standing context. It then makes a second, gated recall attempt for sufficiently
 long prompts. When configured, the local TEI service reranks those candidates
 against the prompt and drops hits below its relevance floor. If TEI is disabled
 or unavailable, the hook falls back to Mnemosyne's lexical relevance score and

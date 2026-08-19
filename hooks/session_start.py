@@ -27,6 +27,9 @@ HOOK_BUDGET_SECONDS = 14.0
 SWEEP_BUDGET_SECONDS = 10.0
 SESSION_HARD_MAX_CHARS = 2500
 SESSION_PROJECT_MAX_ITEMS = 4
+# Researched subject matter is stored on purpose — it is what makes a later
+# prompt about that subject recall something — but it is not standing context.
+SESSION_EXCLUDED_SOURCES = frozenset({"reference"})
 MEMORY_PREAMBLE = (
     "Relevant memories from past conversations (prioritize recent when "
     "conflicting). Only use memories that are directly useful to continue "
@@ -432,6 +435,7 @@ def run_session_start(
         memory
         for memory in recalled
         if _clean_content(memory.get("content")).casefold().startswith(project_tag)
+        and str(memory.get("source", "")).casefold() not in SESSION_EXCLUDED_SOURCES
     ]
     project_facts = filter_memories(
         [project_candidates],

@@ -73,7 +73,13 @@ FACT_SCHEMA: dict[str, Any] = {
                     },
                     "kind": {
                         "type": "string",
-                        "enum": ["preference", "decision", "fact", "lesson"],
+                        "enum": [
+                            "preference",
+                            "decision",
+                            "fact",
+                            "lesson",
+                            "reference",
+                        ],
                     },
                     "scope": {
                         "type": "string",
@@ -98,21 +104,25 @@ FACT_SCHEMA: dict[str, Any] = {
 EXTRACTION_SYSTEM_PROMPT = """\
 Extract zero to five Facts that will still be useful in a later session, once
 the current task and its implementation details are forgotten.
-A Fact must be about the user, their team, their tools, their working style, or
-this project's own code, configuration, decisions, or process.
-Never record the subject matter the session merely read, researched, browsed,
-or was told about. Company profiles, job or recruiter descriptions, third-party
-product behavior, release notes, pricing, article or document content, upstream
-version numbers, dates, and commit hashes are never Facts, however durable they
-sound. Example of what to exclude: "Company X is an AI startup in Ghent" or
-"Feature Y is in public beta on Team plans".
 Kinds, and nothing may be filed under a kind it does not fit:
 preference — an enduring way the user wants work done; always global scope.
 decision — a choice the user or team made about this project, with its reason.
 fact — a durable constraint of this project's own system.
 lesson — a reusable insight learned from this project's own behavior.
-Anything about how the user works is a global preference even when it was said
-while working on one project. Everything else uses project scope.
+reference — durable subject matter the session read, researched, browsed, or
+was told about: company or role descriptions, third-party product behavior,
+release or beta status, pricing, upstream versions, dates, and commit hashes.
+The first four kinds are shown at the start of every later session, so they may
+only ever describe the user, their team, their tools, their working style, or
+this project's own code, configuration, decisions, or process. Anything about
+the outside world is a reference, however durable or decision-like it sounds.
+"Company X is an AI startup in Ghent" and "Feature Y is in public beta on Team
+plans" are references, never decisions, facts, or lessons.
+A rule the user states about future work — "from now on", "always", "never",
+"prefer", "start by" — is a preference and must always be extracted; it is the
+single most valuable thing in a transcript. Anything about how the user works
+is a global preference even when it was said while working on one project.
+Every other kind uses project scope.
 Never record task narration or infer a Fact merely because work was requested
 or completed. Exclude edits, refactors, renames, commands, debugging steps,
 test runs or results, code details, progress, and completion reports.
@@ -183,6 +193,8 @@ def _request_body(
                     f"{_candidate_block(candidates or [])}"
                     "Transcript Delta:\n"
                     f"{serialized_delta}\n\n"
+                    "List every rule the user stated about future work first, "
+                    "then any other durable Fact. "
                     'Return {"facts": [...]} or {"facts": []}.'
                 ),
             },
@@ -404,7 +416,13 @@ def _parse_fact_document(content: Any, api_key: str) -> list[dict[str, Any]] | N
                 not isinstance(content_value, str)
                 or not content_value.strip()
                 or len(content_value) > 1000
-                or kind not in {"preference", "decision", "fact", "lesson"}
+                or kind not in {
+                    "preference",
+                    "decision",
+                    "fact",
+                    "lesson",
+                    "reference",
+                }
                 or scope not in {"global", "project"}
                 or type(importance) not in {int, float}
                 or not math.isfinite(float(importance))

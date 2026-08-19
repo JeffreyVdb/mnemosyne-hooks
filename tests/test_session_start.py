@@ -179,6 +179,15 @@ class SessionStartPayloadTests(unittest.TestCase):
                     "content": "[project: portable-project] Too weak to show.",
                     "score": 0.24,
                 },
+                {
+                    "id": "reference",
+                    "content": (
+                        "[project: portable-project] The upstream feature is in "
+                        "public beta on Team plans."
+                    ),
+                    "score": 0.95,
+                    "source": "reference",
+                },
             ],
         ]
         with tempfile.TemporaryDirectory() as directory:
@@ -220,6 +229,9 @@ class SessionStartPayloadTests(unittest.TestCase):
         self.assertNotIn("A decision is not a Preference.", block)
         self.assertNotIn("Superseded.", block)
         self.assertNotIn("Too weak to show.", block)
+        # Researched subject matter stays in the bank for Prompt Injection and
+        # /recall, but never becomes standing context.
+        self.assertNotIn("public beta", block)
         # The project recall repeats a Preference verbatim; it renders once.
         self.assertEqual(block.count("Prefer focused tests."), 1)
         self.assertLessEqual(len(block), 800)

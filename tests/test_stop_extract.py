@@ -1637,6 +1637,36 @@ class SupersessionTests(unittest.TestCase):
         self.assertNotIn("memory-foreign", prompt)
         self.assertNotIn("memory-noise", prompt)
 
+    def test_reference_kind_is_accepted_and_stored_with_the_project_tag(self) -> None:
+        fact = {
+            "content": "Upstream self-hosted environments are in public beta on Team plans.",
+            "kind": "reference",
+            "scope": "project",
+            "importance": 0.6,
+            "supersedes": [],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            transcript_path = Path(directory) / "reference.jsonl"
+            _write_transcript(transcript_path, "Is that feature GA yet?")
+            succeeded, stored, _deleted, _bodies = self._extract(
+                directory,
+                transcript_path,
+                _openrouter_response([fact]),
+                config=_config(),
+                recall=_candidate_recall(),
+            )
+
+        self.assertTrue(succeeded)
+        self.assertEqual(
+            stored.call_args.args,
+            (
+                "[project: portable-project] Upstream self-hosted environments "
+                "are in public beta on Team plans.",
+                "reference",
+                0.6,
+            ),
+        )
+
     def test_candidate_window_is_capped_project_first(self) -> None:
         project_facts = [
             {
