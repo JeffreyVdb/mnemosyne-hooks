@@ -5,8 +5,13 @@ It uses the `mnemosyne` CLI and one default Mnemosyne bank. There is no MCP
 server and no required daemon; an optional local TEI cross-encoder can improve
 per-prompt ranking without making a paid or generative LLM call.
 
-The read path recalls global user preferences and facts for the current project
-at session start, then makes a second, gated recall attempt for sufficiently
+At session start the read path **enumerates** the user's global preferences —
+`mnemosyne export` filtered to live `preference`/`global` rows, because a query
+cannot reliably retrieve a diverse preference set out of a large bank — orders
+them by project relevance (TEI, when configured), importance, and recency, and
+injects at most 8. It recalls facts for the current project alongside them and
+injects at most 4, which bounds episodic material the extractor mislabelled as
+durable. It then makes a second, gated recall attempt for sufficiently
 long prompts. When configured, the local TEI service reranks those candidates
 against the prompt and drops hits below its relevance floor. If TEI is disabled
 or unavailable, the hook falls back to Mnemosyne's lexical relevance score and

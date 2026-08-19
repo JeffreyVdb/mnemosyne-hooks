@@ -156,6 +156,65 @@ class MnemoTimeoutTests(unittest.TestCase):
             run.assert_not_called()
 
 
+class MnemoExportTests(unittest.TestCase):
+    """Ticket 0011: enumeration of the bank through `mnemosyne export`."""
+
+    def _export_to(self, payload: object):
+        def run(args: list[str], **kwargs: object) -> SimpleNamespace:
+            Path(args[-1]).write_text(json.dumps(payload), encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="Exported", stderr="")
+
+        return run
+
+    def test_returns_working_memory_rows_and_cleans_up(self) -> None:
+        destinations: list[str] = []
+
+        def run(args: list[str], **kwargs: object) -> SimpleNamespace:
+            destinations.append(args[-1])
+            return self._export_to(
+                {"working_memory": [{"id": "a"}, "not-a-row"], "legacy_memories": []}
+            )(args, **kwargs)
+
+        with mock.patch.object(mnemo.subprocess, "run", side_effect=run):
+            rows = mnemo.export_working_memory(caller_budget_seconds=10.0)
+
+        self.assertEqual(rows, [{"id": "a"}])
+        self.assertEqual(len(destinations), 1)
+        self.assertFalse(Path(destinations[0]).exists())
+        self.assertNotEqual(Path(destinations[0]).parent, Path.cwd())
+
+    def test_failures_and_unexpected_documents_yield_no_rows(self) -> None:
+        with mock.patch.object(
+            mnemo.subprocess,
+            "run",
+            return_value=SimpleNamespace(returncode=1, stdout="", stderr="nope"),
+        ):
+            self.assertEqual(
+                mnemo.export_working_memory(caller_budget_seconds=10.0),
+                [],
+            )
+
+        with mock.patch.object(
+            mnemo.subprocess,
+            "run",
+            side_effect=self._export_to({"working_memory": "not-a-list"}),
+        ):
+            self.assertEqual(
+                mnemo.export_working_memory(caller_budget_seconds=10.0),
+                [],
+            )
+
+        with mock.patch.object(
+            mnemo.subprocess,
+            "run",
+            side_effect=OSError("mnemosyne is missing"),
+        ):
+            self.assertEqual(
+                mnemo.export_working_memory(caller_budget_seconds=10.0),
+                [],
+            )
+
+
 class StateTests(unittest.TestCase):
     def test_only_the_claim_owner_can_commit_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

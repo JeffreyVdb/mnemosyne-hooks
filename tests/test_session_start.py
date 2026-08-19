@@ -18,6 +18,25 @@ from hooks import session_start
 from hooks.lib import common, extract as extraction, state, transcript
 
 
+def _preference_row(
+    memory_id: str,
+    content: str,
+    *,
+    importance: float = 0.8,
+    timestamp: str = "2026-08-01T00:00:00",
+    **overrides: object,
+) -> dict[str, object]:
+    return {
+        "id": memory_id,
+        "content": content,
+        "source": "preference",
+        "scope": "global",
+        "importance": importance,
+        "timestamp": timestamp,
+        **overrides,
+    }
+
+
 def _config(**overrides: object) -> dict[str, object]:
     return {**common.DEFAULT_CONFIG, **overrides}
 
@@ -34,6 +53,16 @@ def _write_transcript(path: Path, count: int = 1) -> None:
 
 
 class SessionStartPayloadTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # No test may reach the real bank through the export seam.
+        patcher = mock.patch.object(
+            session_start.mnemo,
+            "export_working_memory",
+            return_value=[],
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _invoke(
         self,
         payload: dict[str, object],
@@ -41,6 +70,7 @@ class SessionStartPayloadTests(unittest.TestCase):
         recalls: list[list[dict[str, object]]],
         *,
         config: dict[str, object] | None = None,
+        exported: list[dict[str, object]] | None = None,
     ) -> tuple[int, str, list[str]]:
         queries: list[str] = []
 
@@ -56,6 +86,11 @@ class SessionStartPayloadTests(unittest.TestCase):
                 return_value=config or _config(),
             ),
             mock.patch.object(session_start.mnemo, "recall", side_effect=recall),
+            mock.patch.object(
+                session_start.mnemo,
+                "export_working_memory",
+                return_value=list(exported or []),
+            ),
         ):
             result = session_start.main(
                 io.StringIO(json.dumps(payload)),
@@ -79,7 +114,7 @@ class SessionStartPayloadTests(unittest.TestCase):
             result, output, queries = self._invoke(
                 claude_payload,
                 directory,
-                [[], []],
+                [[]],
             )
             elapsed = time.monotonic() - started
 
@@ -90,10 +125,7 @@ class SessionStartPayloadTests(unittest.TestCase):
         self.assertLess(elapsed, 15)
         self.assertEqual(
             queries,
-            [
-                "user preferences workflow rules",
-                "[project: portable-project] portable-project",
-            ],
+            ["[project: portable-project] portable-project"],
         )
         self.assertEqual(
             saved["transcript_path"],
@@ -102,35 +134,28 @@ class SessionStartPayloadTests(unittest.TestCase):
 
     def test_current_codex_payload_emits_additional_context_json(self) -> None:
         # Codex 0.145.0's documented command-hook wire fields.
+        exported = [
+            _preference_row("pref-1", "Prefer focused tests.", importance=0.9),
+            _preference_row("noise", " [USER] verbatim transcript noise"),
+            _preference_row(
+                "project-scoped",
+                "Session-scoped memories never reach this section.",
+                scope="session",
+            ),
+            _preference_row(
+                "not-a-preference",
+                "A decision is not a Preference.",
+                source="decision",
+            ),
+            _preference_row("retired", "Superseded.", superseded_by="pref-1"),
+            _preference_row(
+                "second",
+                "Never pipe an install script into a shell.",
+                importance=0.7,
+            ),
+        ]
         recalls = [
             [
-                {
-                    "id": "pref-1",
-                    "content": "Prefer focused tests.",
-                    "score": 0.91,
-                },
-                {
-                    "id": "noise",
-                    "content": " [USER] verbatim transcript noise",
-                    "score": 0.99,
-                },
-                {
-                    "id": "below-floor",
-                    "content": "This should not appear.",
-                    "score": 0.24,
-                },
-                {
-                    "id": "at-floor",
-                    "content": "Exactly at the Score Floor.",
-                    "score": 0.25,
-                },
-            ],
-            [
-                {
-                    "id": "pref-1",
-                    "content": "Same id, different content.",
-                    "score": 0.88,
-                },
                 {
                     "id": "different-id",
                     "content": "Prefer focused tests.",
@@ -150,9 +175,9 @@ class SessionStartPayloadTests(unittest.TestCase):
                     "score": 0.99,
                 },
                 {
-                    "id": "long",
-                    "content": "x" * 500,
-                    "score": 0.75,
+                    "id": "below-floor",
+                    "content": "[project: portable-project] Too weak to show.",
+                    "score": 0.24,
                 },
             ],
         ]
@@ -172,7 +197,8 @@ class SessionStartPayloadTests(unittest.TestCase):
                 codex_payload,
                 directory,
                 recalls,
-                config=_config(session_inject_max_chars=600),
+                config=_config(session_inject_max_chars=800),
+                exported=exported,
             )
             saved = state.load_state("codex-session", directory)
 
@@ -185,13 +211,18 @@ class SessionStartPayloadTests(unittest.TestCase):
         )
         self.assertIn("User preferences:", block)
         self.assertIn("Project 'portable-project':", block)
+        self.assertIn("Prefer focused tests.", block)
+        self.assertIn("Never pipe an install script into a shell.", block)
+        self.assertIn("Use stdlib only.", block)
         self.assertNotIn("[USER]", block)
         self.assertNotIn("[ASSISTANT]", block)
-        self.assertNotIn("This should not appear.", block)
-        self.assertNotIn("Same id, different content.", block)
-        self.assertIn("Exactly at the Score Floor.", block)
+        self.assertNotIn("Session-scoped memories", block)
+        self.assertNotIn("A decision is not a Preference.", block)
+        self.assertNotIn("Superseded.", block)
+        self.assertNotIn("Too weak to show.", block)
+        # The project recall repeats a Preference verbatim; it renders once.
         self.assertEqual(block.count("Prefer focused tests."), 1)
-        self.assertLessEqual(len(block), 600)
+        self.assertLessEqual(len(block), 800)
         self.assertTrue(block.endswith("</mnemosyne-memories>"))
         self.assertEqual(saved["transcript_path"], "")
 
@@ -258,6 +289,11 @@ class SessionStartPayloadTests(unittest.TestCase):
             mock.patch.object(
                 session_start.mnemo,
                 "recall",
+                side_effect=RuntimeError("expected"),
+            ),
+            mock.patch.object(
+                session_start.mnemo,
+                "export_working_memory",
                 side_effect=RuntimeError("expected"),
             ),
         ):
@@ -378,16 +414,13 @@ class SessionStartPayloadTests(unittest.TestCase):
             "cwd": str(Path.cwd()),
             "hook_event_name": "SessionStart",
         }
-        recalls = [
-            [{"id": "large", "content": "z" * 4000, "score": 1.0}],
-            [],
-        ]
         with tempfile.TemporaryDirectory() as directory:
             _result, output, _queries = self._invoke(
                 payload,
                 directory,
-                recalls,
+                [[]],
                 config=_config(session_inject_max_chars=5000),
+                exported=[_preference_row("large", "z" * 4000)],
             )
 
         block = json.loads(output)["hookSpecificOutput"]["additionalContext"]
@@ -401,9 +434,15 @@ class SessionStartPayloadTests(unittest.TestCase):
             "cwd": str(Path.cwd()),
             "hook_event_name": "SessionStart",
         }
+        project = Path.cwd().name
         recalls = [
-            [{"id": "shown", "content": "p" * 500, "score": 1.0}],
-            [{"id": "hidden", "content": "project fact", "score": 1.0}],
+            [
+                {
+                    "id": "hidden",
+                    "content": f"[project: {project}] project fact",
+                    "score": 1.0,
+                }
+            ],
         ]
         with tempfile.TemporaryDirectory() as directory:
             _result, output, _queries = self._invoke(
@@ -411,6 +450,7 @@ class SessionStartPayloadTests(unittest.TestCase):
                 directory,
                 recalls,
                 config=_config(session_inject_max_chars=400),
+                exported=[_preference_row("shown", "p" * 500)],
             )
 
         block = json.loads(output)["hookSpecificOutput"]["additionalContext"]
@@ -418,7 +458,203 @@ class SessionStartPayloadTests(unittest.TestCase):
         self.assertNotIn("Project '", block)
 
 
+class PreferenceEnumerationTests(unittest.TestCase):
+    """Ticket 0011: Preferences are enumerated, not searched for."""
+
+    def _rows(self) -> list[dict[str, object]]:
+        return [
+            _preference_row(
+                "old-critical",
+                "All live infrastructure mutations need explicit approval.",
+                importance=1.0,
+                timestamp="2026-01-01T00:00:00",
+            ),
+            _preference_row(
+                "new-critical",
+                "Never pipe a remote install script into a shell.",
+                importance=1.0,
+                timestamp="2026-08-01T00:00:00",
+            ),
+            _preference_row(
+                "weak",
+                "Write handoff notes under ~/handoff/.",
+                importance=0.3,
+            ),
+            _preference_row(
+                "topical",
+                "Research sessions start from the web search skills.",
+                importance=0.4,
+            ),
+        ]
+
+    def test_only_live_global_preferences_survive(self) -> None:
+        rows = [
+            _preference_row("keep", "Keep this one."),
+            _preference_row("scoped", "Session scope.", scope="session"),
+            _preference_row("kind", "A decision.", source="decision"),
+            _preference_row("gone", "Retired.", superseded_by="keep"),
+            _preference_row("expired", "Expired.", valid_until="2020-01-01T00:00:00"),
+            _preference_row("noise", "[USER] transcript noise."),
+            _preference_row("blank", "   "),
+            _preference_row("dupe", "Keep this one."),
+        ]
+
+        selected = session_start.preferences.candidates(rows)
+
+        self.assertEqual([memory["id"] for memory in selected], ["keep"])
+
+    def test_importance_then_recency_orders_the_default_selection(self) -> None:
+        selected = session_start.preferences.select(
+            self._rows(),
+            "portable-project",
+            _config(),
+        )
+
+        self.assertEqual(
+            [memory["id"] for memory in selected],
+            ["new-critical", "old-critical", "topical", "weak"],
+        )
+
+    def test_max_items_caps_the_section(self) -> None:
+        selected = session_start.preferences.select(
+            self._rows(),
+            "portable-project",
+            _config(),
+            max_items=2,
+        )
+
+        self.assertEqual(
+            [memory["id"] for memory in selected],
+            ["new-critical", "old-critical"],
+        )
+
+    def test_project_relevant_preferences_lead_when_tei_is_configured(self) -> None:
+        def rank(query: str, memories: list[dict[str, object]], **_kwargs: object):
+            self.assertEqual(query, "research")
+            return sorted(
+                (
+                    {
+                        **memory,
+                        "rerank_score": 0.9 if memory["id"] == "topical" else 0.01,
+                    }
+                    for memory in memories
+                ),
+                key=lambda memory: memory["rerank_score"],
+                reverse=True,
+            )
+
+        with mock.patch.object(session_start.preferences.rerank, "rank", rank):
+            selected = session_start.preferences.select(
+                self._rows(),
+                "research",
+                _config(rerank_url="http://tei.invalid/rerank"),
+                max_items=3,
+            )
+
+        self.assertEqual(
+            [memory["id"] for memory in selected],
+            ["topical", "new-critical", "old-critical"],
+        )
+
+    def test_unavailable_tei_falls_back_to_importance(self) -> None:
+        with mock.patch.object(
+            session_start.preferences.rerank,
+            "rank",
+            return_value=None,
+        ):
+            selected = session_start.preferences.select(
+                self._rows(),
+                "research",
+                _config(rerank_url="http://tei.invalid/rerank"),
+                max_items=2,
+            )
+
+        self.assertEqual(
+            [memory["id"] for memory in selected],
+            ["new-critical", "old-critical"],
+        )
+
+    def test_export_failure_yields_no_preferences(self) -> None:
+        with mock.patch.object(
+            session_start.mnemo,
+            "export_working_memory",
+            side_effect=RuntimeError("mnemosyne export exploded"),
+        ):
+            selected = session_start.preferences.global_preferences(
+                "portable-project",
+                _config(),
+                caller_budget_seconds=5.0,
+            )
+
+        self.assertEqual(selected, [])
+
+
+class ProjectSectionCapTests(unittest.TestCase):
+    """Mislabelled Project Facts cannot be filtered, only bounded."""
+
+    def test_project_section_is_capped(self) -> None:
+        payload = {
+            "session_id": "cap-project",
+            "transcript_path": None,
+            "cwd": str(Path.cwd()),
+            "hook_event_name": "SessionStart",
+        }
+        project = Path.cwd().name
+        recalls = [
+            [
+                {
+                    "id": f"fact-{index}",
+                    "content": f"[project: {project}] Durable-sounding junk {index}.",
+                    "score": 0.9 - index / 100,
+                }
+                for index in range(9)
+            ]
+        ]
+        queries: list[str] = []
+
+        def recall(query: str, _k: int, **_kwargs: object):
+            queries.append(query)
+            return recalls[len(queries) - 1]
+
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                mock.patch.object(
+                    session_start,
+                    "load_config",
+                    return_value=_config(),
+                ),
+                mock.patch.object(session_start.mnemo, "recall", side_effect=recall),
+                mock.patch.object(
+                    session_start.mnemo,
+                    "export_working_memory",
+                    return_value=[],
+                ),
+            ):
+                session_start.main(
+                    io.StringIO(json.dumps(payload)),
+                    output,
+                    state_dir=directory,
+                )
+
+        block = json.loads(output.getvalue())["hookSpecificOutput"][
+            "additionalContext"
+        ]
+        rendered = [line for line in block.splitlines() if line.startswith("- ")]
+        self.assertEqual(len(rendered), session_start.SESSION_PROJECT_MAX_ITEMS)
+
+
 class SweepTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # No test may reach the real bank through the export seam.
+        patcher = mock.patch.object(
+            session_start.mnemo,
+            "export_working_memory",
+            return_value=[],
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_failed_real_extraction_preserves_staleness_for_next_sweep(
         self,
     ) -> None:

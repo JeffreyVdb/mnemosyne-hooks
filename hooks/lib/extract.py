@@ -15,7 +15,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import mnemo, state, transcript
+from . import mnemo, preferences, state, transcript
 from .common import STATE_DIR, debug_log, load_config
 from .project import project_name
 
@@ -96,16 +96,27 @@ FACT_SCHEMA: dict[str, Any] = {
 }
 
 EXTRACTION_SYSTEM_PROMPT = """\
-Extract zero to five Facts that were explicitly established and will remain
-useful after the current task and its implementation details are forgotten.
-Keep only enduring user Preferences, project Decisions with their reasons,
-discovered project Constraints, reusable Lessons, and durable Outcomes.
+Extract zero to five Facts that will still be useful in a later session, once
+the current task and its implementation details are forgotten.
+A Fact must be about the user, their team, their tools, their working style, or
+this project's own code, configuration, decisions, or process.
+Never record the subject matter the session merely read, researched, browsed,
+or was told about. Company profiles, job or recruiter descriptions, third-party
+product behavior, release notes, pricing, article or document content, upstream
+version numbers, dates, and commit hashes are never Facts, however durable they
+sound. Example of what to exclude: "Company X is an AI startup in Ghent" or
+"Feature Y is in public beta on Team plans".
+Kinds, and nothing may be filed under a kind it does not fit:
+preference — an enduring way the user wants work done; always global scope.
+decision — a choice the user or team made about this project, with its reason.
+fact — a durable constraint of this project's own system.
+lesson — a reusable insight learned from this project's own behavior.
+Anything about how the user works is a global preference even when it was said
+while working on one project. Everything else uses project scope.
 Never record task narration or infer a Fact merely because work was requested
 or completed. Exclude edits, refactors, renames, commands, debugging steps,
 test runs or results, code details, progress, and completion reports.
-A one-time instruction is not a Preference. Preferences describe ongoing
-working style and always use global scope. Project Decisions, Constraints,
-Lessons, and Outcomes use project scope. Combine a Decision and its reason.
+A one-time instruction is not a Preference.
 Do not restate the prompt and never output secrets. When uncertain, omit.
 An empty list is the correct answer when there is no durable information.
 Existing memories may be listed with their ids. When a new Fact contradicts,
@@ -536,12 +547,6 @@ def _candidate_content(memory: dict[str, Any]) -> str:
     return "" if _NOISE_PREFIX.match(cleaned) else cleaned
 
 
-def _is_global_preference(memory: dict[str, Any]) -> bool:
-    source = str(memory.get("source", "") or "").casefold()
-    scope = str(memory.get("scope", "") or "").casefold()
-    return source in {"", "preference"} and scope in {"", "global"}
-
-
 def supersession_candidates(
     project: str,
     config: dict[str, Any],
@@ -549,9 +554,9 @@ def supersession_candidates(
 ) -> list[tuple[str, str]]:
     """Recall the Memories a new Fact could supersede; never raise.
 
-    Mirrors Session Injection's two recalls and their filters so the window
-    equals what injection actually shows. Any failure yields no candidates,
-    which degrades to plain extraction.
+    Mirrors Session Injection: the project recall and its Project Tag filter,
+    plus the enumerated global Preferences injection now shows. Any failure
+    yields no candidates, which degrades to plain extraction.
     """
     try:
         remaining = float(caller_budget_seconds)
@@ -559,16 +564,14 @@ def supersession_candidates(
             return []
         top_k = max(1, int(config.get("recall_top_k", 10)))
         timeout = float(config.get("mnemosyne_timeout_seconds", 8.0))
-        recalled: list[list[dict[str, Any]]] = [[], []]
-        queries = [
-            "user preferences workflow rules",
-            f"[project: {project}] {project}",
-        ]
+        recalled: list[dict[str, Any]] = []
+        injected_preferences: list[dict[str, Any]] = []
 
-        def _recall_into(index: int, query: str) -> None:
+        def _recall_project() -> None:
+            nonlocal recalled
             try:
-                recalled[index] = mnemo.recall(
-                    query,
+                recalled = mnemo.recall(
+                    f"[project: {project}] {project}",
                     top_k,
                     timeout_seconds=timeout,
                     caller_budget_seconds=remaining,
@@ -576,13 +579,17 @@ def supersession_candidates(
             except Exception as exc:
                 debug_log("Supersession candidate recall failed", error=exc)
 
-        threads = [
-            threading.Thread(
-                target=_recall_into,
-                args=(index, query),
-                daemon=True,
+        def _enumerate_preferences() -> None:
+            nonlocal injected_preferences
+            injected_preferences = preferences.global_preferences(
+                project,
+                config,
+                caller_budget_seconds=remaining,
             )
-            for index, query in enumerate(queries)
+
+        threads = [
+            threading.Thread(target=target, daemon=True)
+            for target in (_enumerate_preferences, _recall_project)
         ]
         for thread in threads:
             thread.start()
@@ -592,9 +599,9 @@ def supersession_candidates(
         project_tag = f"[project: {project}]".casefold()
         ordered = [
             memory
-            for memory in recalled[1]
+            for memory in recalled
             if _candidate_content(memory).casefold().startswith(project_tag)
-        ] + [memory for memory in recalled[0] if _is_global_preference(memory)]
+        ] + injected_preferences
 
         candidates: list[tuple[str, str]] = []
         seen: set[str] = set()

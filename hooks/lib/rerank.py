@@ -10,6 +10,9 @@ from typing import Any
 from .common import debug_log
 
 
+BATCH_SIZE = 16
+
+
 def rank(
     query: str,
     memories: list[dict[str, Any]],
@@ -21,12 +24,38 @@ def rank(
 
     None deliberately differs from an empty list: None tells the caller to
     use its local fallback ranking, while [] is a successful empty result.
+    Requests are batched because TEI answers 413 for a large candidate set.
     """
     if not isinstance(query, str) or not query.strip() or not memories:
         return []
     if not isinstance(url, str) or not url.strip():
         return None
+    if len(memories) <= BATCH_SIZE:
+        return _rank_batch(query, memories, url=url, timeout_seconds=timeout_seconds)
 
+    ranked: list[dict[str, Any]] = []
+    for start in range(0, len(memories), BATCH_SIZE):
+        batch = _rank_batch(
+            query,
+            memories[start : start + BATCH_SIZE],
+            url=url,
+            timeout_seconds=timeout_seconds,
+        )
+        if batch is None:
+            return None
+        ranked.extend(batch)
+    ranked.sort(key=lambda memory: memory.get("rerank_score", 0.0), reverse=True)
+    return ranked
+
+
+def _rank_batch(
+    query: str,
+    memories: list[dict[str, Any]],
+    *,
+    url: str,
+    timeout_seconds: float,
+) -> list[dict[str, Any]] | None:
+    """Rank one TEI-sized batch; None means the caller must fall back."""
     try:
         timeout = float(timeout_seconds)
         if not math.isfinite(timeout) or timeout <= 0:
