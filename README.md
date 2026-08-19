@@ -5,8 +5,14 @@ It uses the `mnemosyne` CLI and one default Mnemosyne bank. There is no MCP
 server and no required daemon; an optional local TEI cross-encoder can improve
 per-prompt ranking without making a paid or generative LLM call.
 
-The read path recalls global user preferences and facts for the current project
-at session start, then makes a second, gated recall attempt for sufficiently
+At session start the read path **enumerates** the user's global preferences —
+`mnemosyne export` filtered to live `preference`/`global` rows, because a query
+cannot reliably retrieve a diverse preference set out of a large bank — orders
+them by project relevance (TEI, when configured), importance, and recency, and
+injects at most 8. It recalls facts for the current project alongside them and
+injects at most 4, skipping `reference` memories — researched subject matter is
+stored on purpose so a later prompt about that subject recalls it, but it is
+not standing context. It then makes a second, gated recall attempt for sufficiently
 long prompts. When configured, the local TEI service reranks those candidates
 against the prompt and drops hits below its relevance floor. If TEI is disabled
 or unavailable, the hook falls back to Mnemosyne's lexical relevance score and
@@ -22,6 +28,18 @@ because its SessionEnd budget is too small for an LLM call. The next session's
 stale-state sweep can recover that remaining delta.
 
 A memory failure always exits successfully so it cannot break an agent session.
+
+## Tests
+
+```sh
+uv run --with pytest python -m pytest tests/ -q
+```
+
+`tests/test_e2e_injection.py` runs the hooks against a throwaway Mnemosyne bank
+(`MNEMOSYNE_DATA_DIR` + `MNEMOSYNE_BANK`), never the user's own. Its extraction
+half spends real tokens and only runs with `MNEMOSYNE_HOOKS_E2E=1` and a
+configured endpoint; set `MNEMOSYNE_HOOKS_RERANK_URL` to also cover TEI
+ordering of Preferences.
 
 ## Install
 

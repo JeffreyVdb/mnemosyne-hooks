@@ -14,11 +14,11 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 try:
-    from .lib import mnemo, state, transcript
+    from .lib import mnemo, preferences, state, transcript
     from .lib.common import debug_log, exit_zero, load_config, parse_hook_input
     from .lib.project import project_name
 except ImportError:  # Direct execution after installation under scripts/.
-    from lib import mnemo, state, transcript
+    from lib import mnemo, preferences, state, transcript
     from lib.common import debug_log, exit_zero, load_config, parse_hook_input
     from lib.project import project_name
 
@@ -26,6 +26,10 @@ except ImportError:  # Direct execution after installation under scripts/.
 HOOK_BUDGET_SECONDS = 14.0
 SWEEP_BUDGET_SECONDS = 10.0
 SESSION_HARD_MAX_CHARS = 2500
+SESSION_PROJECT_MAX_ITEMS = 4
+# Researched subject matter is stored on purpose — it is what makes a later
+# prompt about that subject recall something — but it is not standing context.
+SESSION_EXCLUDED_SOURCES = frozenset({"reference"})
 MEMORY_PREAMBLE = (
     "Relevant memories from past conversations (prioritize recent when "
     "conflicting). Only use memories that are directly useful to continue "
@@ -230,11 +234,19 @@ def _is_near_duplicate(content: str, prior_contents: list[str]) -> bool:
 def filter_memories(
     groups: list[list[dict[str, Any]]],
     score_floor: float,
+    prior_contents: list[str] | None = None,
 ) -> list[list[dict[str, Any]]]:
-    """Apply the Score Floor, transcript-noise filter, and cross-group dedup."""
+    """Apply the Score Floor, transcript-noise filter, and cross-group dedup.
+
+    ``prior_contents`` seeds the dedup state with content that is already going
+    to be rendered — the enumerated Preferences — so a project Fact restating
+    one of them is dropped.
+    """
     seen_ids: set[str] = set()
-    seen_content: set[str] = set()
-    accepted_contents: list[str] = []
+    accepted_contents: list[str] = list(prior_contents or [])
+    seen_content: set[str] = {
+        content.casefold() for content in accepted_contents
+    }
     filtered: list[list[dict[str, Any]]] = []
 
     for group in groups:
@@ -325,6 +337,20 @@ def render_memories(
     return opening + "\n".join(body_lines) + closing
 
 
+def select_preferences(
+    project: str,
+    config: dict[str, Any],
+    *,
+    caller_budget_seconds: float,
+) -> list[dict[str, Any]]:
+    """Enumerate the global Preferences to inject; never raise."""
+    return preferences.global_preferences(
+        project,
+        config,
+        caller_budget_seconds=caller_budget_seconds,
+    )
+
+
 def _remaining(deadline: float, monotonic: Callable[[], float]) -> float:
     return max(0.0, deadline - monotonic())
 
@@ -369,16 +395,15 @@ def run_session_start(
 
     recall_memory = recall or mnemo.recall
     top_k = int(config["recall_top_k"])
-    recalled: list[list[dict[str, Any]]] = [[], []]
-    queries = [
-        "user preferences workflow rules",
-        f"[project: {current_project}] {current_project}",
-    ]
+    project_query = f"[project: {current_project}] {current_project}"
+    recalled: list[dict[str, Any]] = []
+    user_preferences: list[dict[str, Any]] = []
 
-    def _recall_into(index: int, query: str, budget: float) -> None:
+    def _recall_project(budget: float) -> None:
+        nonlocal recalled
         try:
-            recalled[index] = recall_memory(
-                query,
+            recalled = recall_memory(
+                project_query,
                 top_k,
                 timeout_seconds=float(config["mnemosyne_timeout_seconds"]),
                 caller_budget_seconds=budget,
@@ -386,45 +411,39 @@ def run_session_start(
         except Exception as exc:
             debug_log("SessionStart recall failed", error=exc)
 
+    def _enumerate_preferences(budget: float) -> None:
+        nonlocal user_preferences
+        user_preferences = select_preferences(
+            current_project,
+            config,
+            caller_budget_seconds=budget,
+        )
+
     remaining = _remaining(hook_deadline, monotonic)
     if remaining >= _MIN_CALL_BUDGET_SECONDS:
         threads = [
-            threading.Thread(
-                target=_recall_into,
-                args=(index, query, remaining),
-                daemon=True,
-            )
-            for index, query in enumerate(queries)
+            threading.Thread(target=target, args=(remaining,), daemon=True)
+            for target in (_enumerate_preferences, _recall_project)
         ]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join(timeout=_remaining(hook_deadline, monotonic))
 
-    preference_candidates = [
-        memory
-        for memory in recalled[0]
-        if (
-            not memory.get("source")
-            or str(memory.get("source", "")).casefold() == "preference"
-        )
-        and (
-            not memory.get("scope")
-            or str(memory.get("scope", "")).casefold() == "global"
-        )
-    ]
     project_tag = f"[project: {current_project}]".casefold()
     project_candidates = [
         memory
-        for memory in recalled[1]
+        for memory in recalled
         if _clean_content(memory.get("content")).casefold().startswith(project_tag)
+        and str(memory.get("source", "")).casefold() not in SESSION_EXCLUDED_SOURCES
     ]
-    preferences, project_facts = filter_memories(
-        [preference_candidates, project_candidates],
+    project_facts = filter_memories(
+        [project_candidates],
         float(config["session_score_floor"]),
-    )
+        [memory["content"] for memory in user_preferences],
+    )[0][:SESSION_PROJECT_MAX_ITEMS]
     return render_memories(
-        preferences,
+        user_preferences,
         project_facts,
         current_project,
         min(

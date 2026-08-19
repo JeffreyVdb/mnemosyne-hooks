@@ -96,6 +96,16 @@ def _live_openrouter_key() -> str:
 
 
 class StopExtractTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # No test may reach the real bank through the export seam.
+        patcher = mock.patch.object(
+            extract.mnemo,
+            "export_working_memory",
+            return_value=[],
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _invoke(
         self,
         payload: dict[str, object],
@@ -157,13 +167,8 @@ class StopExtractTests(unittest.TestCase):
             self.assertEqual(output, "")
             request.assert_called_once()
             self.assertEqual(
-                sorted(call.args[0] for call in recall.call_args_list),
-                sorted(
-                    [
-                        "user preferences workflow rules",
-                        "[project: portable-project] portable-project",
-                    ]
-                ),
+                [call.args[0] for call in recall.call_args_list],
+                ["[project: portable-project] portable-project"],
             )
             store.assert_not_called()
             self.assertEqual(after["checkpoint"], 2)
@@ -668,7 +673,7 @@ class StopExtractTests(unittest.TestCase):
                 saved = state.load_state("stop-session", directory)
 
             self.assertEqual(result, 0)
-            self.assertEqual(recall.call_count, 2)
+            self.assertEqual(recall.call_count, 1)
             store.assert_not_called()
             self.assertEqual(saved["checkpoint"], 1)
             for call in log.call_args_list:
@@ -1244,22 +1249,31 @@ class StopExtractTests(unittest.TestCase):
             )
 
 
-CANDIDATE_QUERIES = (
-    "user preferences workflow rules",
-    "[project: portable-project] portable-project",
-)
+CANDIDATE_QUERIES = ("[project: portable-project] portable-project",)
+
+
+def _preference_rows(contents: list[str]) -> list[dict[str, object]]:
+    """Exported working-memory rows for the enumerated Preference window."""
+    return [
+        {
+            "id": f"preference-{index}",
+            "content": content,
+            "source": "preference",
+            "scope": "global",
+            "importance": 0.9 - index / 100,
+            "timestamp": "2026-08-01T00:00:00",
+        }
+        for index, content in enumerate(contents)
+    ]
 
 
 def _candidate_recall(
-    preferences: list[dict[str, object]] | None = None,
     project_facts: list[dict[str, object]] | None = None,
     dedup: list[dict[str, object]] | None = None,
 ):
-    """Serve the two candidate queries; every other query is a dedup probe."""
+    """Serve the candidate query; every other query is a dedup probe."""
     def recall(query: str, *_args: object, **_kwargs: object) -> list[dict]:
         if query == CANDIDATE_QUERIES[0]:
-            return list(preferences or [])
-        if query == CANDIDATE_QUERIES[1]:
             return list(project_facts or [])
         return list(dedup or [])
 
@@ -1269,6 +1283,16 @@ def _candidate_recall(
 class SupersessionTests(unittest.TestCase):
     """Ticket 0010: write-time supersession of contradicted Memories."""
 
+    def setUp(self) -> None:
+        # No test may reach the real bank through the export seam.
+        patcher = mock.patch.object(
+            extract.mnemo,
+            "export_working_memory",
+            return_value=[],
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _extract(
         self,
         directory: str,
@@ -1277,6 +1301,7 @@ class SupersessionTests(unittest.TestCase):
         *,
         config: dict[str, object],
         recall: object,
+        exported: object = None,
         store: object = "stored-new",
         delete: object = True,
         log: mock.Mock | None = None,
@@ -1320,6 +1345,15 @@ class SupersessionTests(unittest.TestCase):
                 extract.mnemo,
                 "recall",
                 side_effect=recall if callable(recall) else _candidate_recall(),
+            ),
+            mock.patch.object(
+                extract.mnemo,
+                "export_working_memory",
+                **(
+                    {"side_effect": exported}
+                    if callable(exported) or isinstance(exported, BaseException)
+                    else {"return_value": list(exported or [])}
+                ),
             ),
             mock.patch.object(extract.mnemo, "store", **store_kwargs) as stored,
             mock.patch.object(extract.mnemo, "delete", **delete_kwargs) as deleted,
@@ -1512,6 +1546,7 @@ class SupersessionTests(unittest.TestCase):
                 _openrouter_response([fact]),
                 config=_config(),
                 recall=failing_recall,
+                exported=RuntimeError("mnemosyne export exploded"),
             )
 
         self.assertTrue(succeeded)
@@ -1559,22 +1594,25 @@ class SupersessionTests(unittest.TestCase):
                 transcript_path,
                 _openrouter_response([]),
                 config=_config(),
+                exported=[
+                    {
+                        "id": "memory-session-scoped",
+                        "content": "A session-scoped note.",
+                        "source": "preference",
+                        "scope": "session",
+                        "importance": 0.9,
+                        "timestamp": "2026-08-01T00:00:00",
+                    },
+                    {
+                        "id": "memory-preference",
+                        "content": "The user prefers terse updates.",
+                        "source": "preference",
+                        "scope": "global",
+                        "importance": 0.8,
+                        "timestamp": "2026-08-01T00:00:00",
+                    },
+                ],
                 recall=_candidate_recall(
-                    preferences=[
-                        {
-                            "id": "memory-session-scoped",
-                            "content": "A session-scoped note.",
-                            "score": 0.4,
-                            "scope": "session",
-                        },
-                        {
-                            "id": "memory-preference",
-                            "content": "The user prefers terse updates.",
-                            "score": 0.4,
-                            "source": "preference",
-                            "scope": "global",
-                        },
-                    ],
                     project_facts=[
                         {
                             "id": "memory-foreign",
@@ -1599,6 +1637,36 @@ class SupersessionTests(unittest.TestCase):
         self.assertNotIn("memory-foreign", prompt)
         self.assertNotIn("memory-noise", prompt)
 
+    def test_reference_kind_is_accepted_and_stored_with_the_project_tag(self) -> None:
+        fact = {
+            "content": "Upstream self-hosted environments are in public beta on Team plans.",
+            "kind": "reference",
+            "scope": "project",
+            "importance": 0.6,
+            "supersedes": [],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            transcript_path = Path(directory) / "reference.jsonl"
+            _write_transcript(transcript_path, "Is that feature GA yet?")
+            succeeded, stored, _deleted, _bodies = self._extract(
+                directory,
+                transcript_path,
+                _openrouter_response([fact]),
+                config=_config(),
+                recall=_candidate_recall(),
+            )
+
+        self.assertTrue(succeeded)
+        self.assertEqual(
+            stored.call_args.args,
+            (
+                "[project: portable-project] Upstream self-hosted environments "
+                "are in public beta on Team plans.",
+                "reference",
+                0.6,
+            ),
+        )
+
     def test_candidate_window_is_capped_project_first(self) -> None:
         project_facts = [
             {
@@ -1608,16 +1676,9 @@ class SupersessionTests(unittest.TestCase):
             }
             for index in range(12)
         ]
-        preferences = [
-            {
-                "id": f"preference-{index}",
-                "content": f"Preference {index}.",
-                "score": 0.5,
-                "source": "preference",
-                "scope": "global",
-            }
-            for index in range(8)
-        ]
+        preference_rows = _preference_rows(
+            [f"Preference {index}." for index in range(8)]
+        )
         with tempfile.TemporaryDirectory() as directory:
             transcript_path = Path(directory) / "cap.jsonl"
             _write_transcript(transcript_path, "A durable decision was made.")
@@ -1626,10 +1687,8 @@ class SupersessionTests(unittest.TestCase):
                 transcript_path,
                 _openrouter_response([]),
                 config=_config(),
-                recall=_candidate_recall(
-                    preferences=preferences,
-                    project_facts=project_facts,
-                ),
+                recall=_candidate_recall(project_facts=project_facts),
+                exported=preference_rows,
             )
 
         prompt = bodies[0]["messages"][1]["content"]
@@ -1691,9 +1750,7 @@ class SupersessionTests(unittest.TestCase):
         }
         stored_ids: list[str] = []
 
-        def bank_recall(query: str, *_args: object, **_kwargs: object) -> list[dict]:
-            if query == CANDIDATE_QUERIES[0]:
-                return []
+        def bank_recall(_query: str, *_args: object, **_kwargs: object) -> list[dict]:
             return [dict(memory) for memory in bank.values()]
 
         def bank_store(
@@ -1735,10 +1792,17 @@ class SupersessionTests(unittest.TestCase):
                 delete=bank_delete,
             )
 
-            with mock.patch.object(
-                session_start,
-                "load_config",
-                return_value=_config(),
+            with (
+                mock.patch.object(
+                    session_start,
+                    "load_config",
+                    return_value=_config(),
+                ),
+                mock.patch.object(
+                    session_start.mnemo,
+                    "export_working_memory",
+                    return_value=[],
+                ),
             ):
                 block = session_start.run_session_start(
                     {

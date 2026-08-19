@@ -422,7 +422,13 @@ class SkillsStructureTests(unittest.TestCase):
                             ),
                             "",
                         )
-                        for kind in ("preference", "decision", "fact", "lesson"):
+                        for kind in (
+                            "preference",
+                            "decision",
+                            "fact",
+                            "lesson",
+                            "reference",
+                        ):
                             self.assertIn(kind, kind_line)
                     with self.subTest(requirement="project tag guidance"):
                         self.assertIn("git root", normalized_body)

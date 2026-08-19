@@ -73,16 +73,31 @@ escape hatch — but the default is dep-free.
    deliberate safety deviation from sweeping every older state: it avoids racing normal parallel
    sessions, delays crash recovery until a later SessionStart after that hour, and means a live but
    idle session older than one hour can be swept and lose its Checkpoint.
-2. Recall #1 — Preferences: `mnemosyne recall "user preferences workflow rules" 10 --json`.
-3. Recall #2 — Project Facts: `mnemosyne recall "[project: <name>] <name>" 10 --json`.
-   Both recalls run in parallel threads; each CLI call pays a ~1s fixed startup
-   cost, so parallelism roughly halves SessionStart wall time.
-4. Keep only global `preference` results in the first group and exact Project
-   Tags in the second. Prefer Mnemosyne's lexical relevance score over its
-   recency-decayed combined score, apply the Score Floor, drop transcript and
+2. Preferences — **enumerated, not searched**: `mnemosyne export <tmpfile>`, then keep
+   `working_memory` rows with `source=preference`, `scope=global`, no `superseded_by`, and no
+   expired `valid_until`. Preferences answer "how does this user work", so the set must be complete
+   and stable; a query cannot deliver that. Measured on a 726-memory bank: the meta-query this
+   replaces returned **0** of the **55** stored global Preferences at `top_k` 10 *and* 25, so the
+   `User preferences:` section was always empty. Export costs ~1.0s, the same order as the recall it
+   replaces, and is written to a private temp file because `mnemosyne export` with no argument
+   writes into the data dir.
+3. Recall — Project Facts: `mnemosyne recall "[project: <name>] <name>" 10 --json`. The enumeration
+   and the recall run in parallel threads; each CLI call pays a ~1s fixed startup cost, so
+   parallelism roughly halves SessionStart wall time.
+4. Order the Preferences by project relevance, then importance, then recency: when `rerank_url` is
+   configured, TEI ranks them against the current project name and hits at or above
+   `rerank_score_floor` lead, at most 3 of them; every remaining slot is filled by importance, so a
+   project the user holds no Preferences about still receives their standing ones. At most 8
+   Preferences are injected. TEI is used for topical relevance only — it scores every Memory 0.0000
+   for an abstract query such as "durable user preferences and project conventions", so it cannot
+   separate durable from episodic and is never asked to.
+   Keep only exact Project Tags in the recall group, prefer Mnemosyne's lexical relevance score over
+   its recency-decayed combined score, apply the Score Floor, drop transcript and
    reasoning noise (`[USER]`, `[ASSISTANT]`, `<think>`, and `[MEMORIA ...]`
-   prefixes), suppress exact and near-duplicate content, render one block, and
-   hard cap it at 2500 chars:
+   prefixes), suppress content that repeats an injected Preference, suppress exact and
+   near-duplicate content, and keep **at most 4 Project Facts** — Facts the extractor mislabelled
+   cannot be filtered by kind, importance, or score, only bounded. Render one block and hard cap it
+   at 2500 chars:
 
 ```
 <mnemosyne-memories>
@@ -135,10 +150,12 @@ Use /recall for deeper memory search.
    Compaction detection: transcript shorter than Checkpoint → treat as fresh from index 0 (hindsight's trick).
 3. Serialize the Delta compactly (role + text, tool results truncated, injected blocks stripped).
 4. Supersession candidates (skipped when `supersede` is false or the Delta is empty): the same two
-   recalls Session Injection runs — `"user preferences workflow rules"` and
-   `"[project: <name>] <name>"` — in parallel threads, filtered the same way (global `preference`
-   results / exact Project Tag; transcript and reasoning noise dropped). At most 15 survive, project
-   Facts first, as `(id, content)`. Failure is non-fatal: no candidates means plain extraction. The
+   sources Session Injection uses — the enumerated global Preferences and the
+   `"[project: <name>] <name>"` recall — in parallel threads, filtered the same way (exact Project
+   Tag; transcript and reasoning noise dropped), except that `reference` Memories stay in the window
+   so an outdated one ("in public beta") can still be retired by its successor ("generally
+   available") even though injection never shows it. At most 15 survive, project Facts first, as
+   `(id, content)`. Failure is non-fatal: no candidates means plain extraction. The
    window deliberately equals what Session Injection surfaces, so supersession cleans up exactly the
    Memories that pollute injections; a contradicted Memory outside the top 15 is simply not citable
    (today's status quo, not a regression).
@@ -154,10 +171,13 @@ Use /recall for deeper memory search.
    this endpoint and cannot be disabled":
 
 ```json
-{"facts": [{"content": "...", "kind": "preference|decision|fact|lesson",
+{"facts": [{"content": "...", "kind": "preference|decision|fact|lesson|reference",
             "scope": "global|project", "importance": 0.0, "supersedes": ["<id>"]}]}
 ```
 
+   The user message closes by asking for every rule the user stated about future work first: a
+   cheap extraction model otherwise reports only the topic it just researched and drops the stated
+   Preference (measured 1/4 without that line, 5/5 with it).
    Candidates are appended to the user message as an `Existing memories:` block, one
    `<id>: <content>` line each, tag-neutralized like every other recalled string. The extractor is
    told to cite an id in `supersedes` only when the new Fact contradicts, reverses, or updates that
@@ -165,8 +185,15 @@ Use /recall for deeper memory search.
    so `supersedes` is required and `[]` means "supersedes nothing"; the local parser also accepts a
    Fact with the key missing (non-strict fallback models) and defaults it to `[]`.
    Instructions to the extractor: durable only — preferences, decisions with reasons, discovered
-   constraints, outcomes. No task narration, no code, no restating the prompt. Empty list is a good
-   answer. `strict: true` is requested from the route but is not trusted: the hook validates the
+   constraints, outcomes, and researched subject matter. `preference`, `decision`, `fact`, and
+   `lesson` are the kinds Session Injection shows, so they may only describe the user, their team,
+   their tools, their working style, or this project's own code, configuration, decisions, or
+   process. Everything about the outside world — company and role descriptions, third-party product
+   behavior, beta or release status, upstream versions, commit hashes — is a `reference`, however
+   decision-like it sounds. References are still stored and still recalled per prompt; they are just
+   never standing context. Anything about how the user works is a global preference even when it was
+   said inside one project. No task narration, no code, no restating the prompt. Empty list is a
+   good answer. `strict: true` is requested from the route but is not trusted: the hook validates the
    document shape and every Fact locally before any recall or store. Local validation enforces
    structure and safety, not semantic keyword guesses: schema-valid Facts are never discarded merely
    because they mention tests, refactors, renames, files, or call sites. Durable-vs-narration
@@ -359,3 +386,4 @@ mnemosyne-hooks/
 | 6 | Python3 stdlib hooks, bash installer | Same conclusion hindsight and pmb reached independently. |
 | 7 | Marker strip-then-add config merge | pmb's approach: idempotent, upgrade-in-place, never clobbers foreign hooks (hindsight's shallow merge would). |
 | 8 | Write-time supersession, plain delete | Stale Facts crowd the injection budgets and the reranker cannot help (an outdated decision *is* relevant). Lifecycle on the write path costs zero extra LLM calls and zero read-path latency. The model may only cite ids from the ≤15 candidates shown that run, so one misfiring run can delete at most that window — the same set Session Injection already surfaces. Kill switch: `"supersede": false`. |
+| 9 | Preferences enumerated, Project Facts capped, `reference` kind | Recall answers "what matches this query", not "how does this user work": on a 726-memory bank the Preference meta-query returned 0 of 55 stored global Preferences, so the section was always empty while episodic project junk filled the budget. `mnemosyne export` enumerates them exactly for the same ~1s the recall cost. Extractor-mislabelled Facts (junk filed as `decision` with importance 1.0) survive every read-path filter, so the Project section is bounded at 4 instead. Researched subject matter is worth storing — a later prompt about that subject should recall it — so it gets its own `reference` kind that Prompt Injection serves and Session Injection skips, instead of being dropped at write time. See ticket 0011. |

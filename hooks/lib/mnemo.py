@@ -7,6 +7,7 @@ import math
 import os
 import re
 import subprocess
+import tempfile
 from typing import Any
 
 from .common import debug_log, load_config
@@ -105,6 +106,38 @@ def store(
     except Exception as exc:
         debug_log("mnemosyne store wrapper failed", error=exc)
         return None
+
+
+def export_working_memory(
+    *,
+    timeout_seconds: float | None = None,
+    caller_budget_seconds: float = _DEFAULT_CALLER_BUDGET_SECONDS,
+) -> list[dict[str, Any]]:
+    """Return the bank's working-memory rows, or [] on any failure.
+
+    Enumeration, not search: the CLI has no scope or source filter, and a
+    semantic query cannot retrieve a diverse Preference set out of a large
+    bank (ticket 0011). The export is written to a private temporary file
+    because `mnemosyne export` with no argument writes into the data dir.
+    """
+    try:
+        with tempfile.TemporaryDirectory(prefix="mnemosyne-hooks-") as scratch:
+            destination = os.path.join(scratch, "export.json")
+            if _run(
+                ["export", destination],
+                timeout_seconds=timeout_seconds,
+                caller_budget_seconds=caller_budget_seconds,
+            ) is None:
+                return []
+            with open(destination, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        rows = payload.get("working_memory") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            return []
+        return [row for row in rows if isinstance(row, dict)]
+    except Exception as exc:
+        debug_log("mnemosyne export wrapper failed", error=exc)
+        return []
 
 
 def recall(
