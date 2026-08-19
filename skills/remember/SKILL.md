@@ -1,15 +1,19 @@
 ---
 name: remember
-description: Use when the user states a preference or asks to remember a fact, decision, lesson, or project constraint; normalize it into a durable Fact and store it.
+description: Use when the user states a preference or asks to remember a fact, decision, lesson, reference, or project constraint; normalize it into a durable Fact and store it.
 ---
 
 # Remember a Fact
 
 Turn the user's request into one distilled, durable Fact. A Fact is not a verbatim
 transcript or a dump of the surrounding conversation. Choose its kind while
-normalizing it: Preference, decision, lesson, or Project Fact. Use a Preference
-for a fact about how the user works independent of a Project; use a Project Fact
-for a decision, event, or constraint tied to one Project.
+normalizing it: Preference, decision, lesson, Project Fact, or reference. Use a
+Preference for a fact about how the user works independent of a Project; use a
+Project Fact for a decision, event, or constraint tied to one Project. Use
+`reference` for subject matter about the outside world — a company or role, a
+third-party product's behavior, beta or release status, an upstream version or
+commit — however durable it sounds. Session start shows every kind but
+`reference`; a reference is still recalled per prompt and by `/recall`.
 
 For a Project Fact, determine the Project name from the git root directory name
 (or the current directory basename when there is no git root) and put the exact
@@ -25,7 +29,7 @@ Choose importance deliberately:
 
 Run exactly one store command. The CLI accepts `content source importance`
 positionally; in this integration, pass the selected kind as that source value.
-Choose one of `preference`, `decision`, `fact`, or `lesson`; do not add
+Choose one of `preference`, `decision`, `fact`, `lesson`, or `reference`; do not add
 `--scope` or `--kind` flags. For a Project Fact, run:
 
 ```sh
